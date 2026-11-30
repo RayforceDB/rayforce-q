@@ -526,7 +526,8 @@ T["raise text";      $[RA;"custom failure"~@[h;"(raise \"custom failure\")";{x}]
 T["raise symbol";    $[RA;"TIME"~@[h;"(raise 'TIME)";{x}];@[h;"(raise 'TIME)";{x like "domain*"}]]]
 T["name text";       @[h;"(undefined_fn 1)";{(x like "name: *")&0<count x ss "undefined_fn"}]]
 T["builtin text";    @[h;"(+ 1 \"a\")";{x like "type: *"}]]
-T["no message";      "parse"~@[h;"(+ 1 2";{x}]]
+/ core v3.5.0 gives a parse error a message; before it the category arrives alone
+T["no message";      @[h;"(+ 1 2";{(x~"parse")|x like "parse: ?*"}]]
 r:h"(do (set boom (fn [x] (raise \"custom failure\"))) 1)"
 T["raise via call";  $[RA;"custom failure"~@[h;(`boom;::);{x}];@[h;(`boom;::);{x like "domain*"}]]]
 / a result with no q value (a lambda): the whole text arrives, not its first 7 characters

@@ -2,6 +2,13 @@
 
 All notable changes to `rayforce-q` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres to [Semantic Versioning](https://semver.org/). Bindings pin a tag, so each release is a stable point they can build against.
 
+## [Unreleased]
+
+Built and tested (`make test` with a real q, `make rayforce` and
+`make check-binary`) against core v3.5.0 (`61a56d8`). No source change was
+needed. Core v3.5.0 gives a parse error a message, so a q client now receives
+`parse: unterminated list ...` where it received `parse`.
+
 ## [2.7.0]
 
 Needs rayforce core v2.11.0 or later, as before. Some features need a newer
