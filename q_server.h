@@ -213,7 +213,9 @@ void q_readonly_forget(void);
  * journaled as (.q.dispatch_sync (quote <request>)), so `.log.replay` runs the
  * request through whichever hook is installed then: install the hooks before
  * replaying (the application loads its code, `.q.on` included, first), or the
- * replay evaluates the requests by default. */
+ * replay evaluates the requests by default. A string from a restricted caller
+ * is refused with `access`, as a string request on a restricted connection
+ * is: the hook runs trusted and must not receive source text. */
 ray_t *q_dispatch_sync(ray_t *req);
 
 /* Tests only: make the next allocation of an unsent reply/post tail fail. */

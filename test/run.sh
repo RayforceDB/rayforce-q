@@ -128,6 +128,9 @@ echo "running restricted frame selftest..."
 echo "running hook scope selftest..."
 "$DRIVER" --hook-scope-selftest "$CORE_ISOLATES"
 
+echo "running dispatch source selftest..."
+"$DRIVER" --dispatch-source-selftest
+
 echo "running connection introspection selftest..."
 "$DRIVER" --conn-introspection-selftest
 

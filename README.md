@@ -67,7 +67,7 @@ An empty (or whitespace-only) request answers `(::)`, like kdb's `h ""`. An engi
 (.q.on 'sync (fn [r]
   (if (== (first r) '.net.sub)               ;; q: h(`.net.sub;5) -- a name the default eval could not call
       (do (set subs (concat subs (list (.q.handle)))) 5)
-      (eval r))))
+      (raise "unknown request"))))           ;; never (eval r): a hook runs trusted
 (.q.post (first subs) (list 'upd (dict ['a 'b] [1 2])))   ;; q client receives (`upd;`a`b!1 2) async
 ```
 
@@ -98,7 +98,7 @@ of its columns and the supplied schema. Every schema name must nevertheless
 match at least one table in that collection, so a misspelled column fails the
 encode instead of silently using the default wire kind everywhere.
 
-`.q.on.*` cannot be `set` from Rayfall (dotted names are reserved), hence the verb; semantics mirror the core's `.ipc.on.*`. A char-vector request reaches the sync/async hook as an unparsed string (`(eval (parse r))` reproduces the default), a hook error is encoded to the client (sync) or logged (async, open, close). `(.q.handle)` is valid inside all four hooks. Hooks are process-global and live as long as the runtime: `ray_poll_destroy` releases them after the open connections' close hooks have run, a runtime destroyed without a poll needs `q_hooks_release()` first, and `q_env_register()` (once per runtime) drops what an earlier runtime left.
+`.q.on.*` cannot be `set` from Rayfall (dotted names are reserved), hence the verb. A hook runs trusted, unlike the core's `.ipc.on.*` (see [Restricted connections](#restricted-connections)). A char-vector request from an unrestricted connection reaches the sync/async hook as an unparsed string. A hook error is encoded to the client (sync) or logged (async, open, close). `(.q.handle)` is valid inside all four hooks. Hooks are process-global and live as long as the runtime: `ray_poll_destroy` releases them after the open connections' close hooks have run, a runtime destroyed without a poll needs `q_hooks_release()` first, and `q_env_register()` (once per runtime) drops what an earlier runtime left.
 
 **Seeing the connections.** `'open` fires when the login handshake of an inbound connection completes, before any frame of it is read, so a script learns of a peer that has connected but not yet sent anything; its `(.q.handle)` is the value every later hook and frame of that connection sees. An error raised by the hook is logged and does not close the connection or stop the listener (as for `'close`). `(.q.handles)` returns one row per open, established inbound q connection (a login in progress, a connection being closed, and connections made with `.q.connect` are not listed), with the columns of the core's `(.ipc.handle h)` that mean the same thing: `handle` (what `(.q.handle)` yields for it), `queued_bytes` (bytes of `.q.post`ed or reply frames the socket has not taken yet) and `limit_bytes` (the cap on that queue, 256 MiB), all i64; with no connection it is an empty table with the same columns. Like `.q.post`, whose handles it lists, it is refused for a restricted (`-U`) peer; hooks and the embedding script can call it.
 
@@ -174,19 +174,34 @@ ray_t  *q_conn_table(ray_poll_t *poll);  /* open inbound connections: handle, qu
 void    q_hooks_release(void);              /* release every hook; heap still alive */
 ```
 
+#### Restricted connections
+
 For an untrusted Q peer, call `ray_poll_set_restricted(poll, true)` before
-`q_serve` or `q_conn_attach`. Each connection snapshots that setting: pushed
-source strings are rejected, and expression lists cannot call builtins marked
-`RAY_FN_RESTRICTED`. With `Q_HAVE_RESTRICT_FRAMES` (core v3.5.0 and later;
-[INTEGRATING.md](./docs/INTEGRATING.md#2-compile-qc-into-your-native-build)
-says which cores set it) a request also binds only in frames it opens itself,
-so it cannot rebind a local of a frame the embedder has open while it runs the
-poll. A handler installed locally with `.q.on` remains trusted and receives
-the decoded request as data, so it can validate and persist an allowed update.
-With `Q_HAVE_RESTRICT_FRAMES` the handler sees only its own frames and the
-globals, so a request that reaches it through `.q.dispatch_sync` cannot shadow
-a name it reads. Without it the request can: its `let` of a function the
-handler calls runs the peer's function unrestricted. This is an evaluation
+`q_serve` or `q_conn_attach`; `-U` does it for the `-q` listener. Each
+connection keeps the setting it was created with, and runs its requests under
+the core's restricted evaluator:
+
+- A call list cannot reach a builtin marked `RAY_FN_RESTRICTED` (`access`),
+  and one whose head names nothing fails with `name`.
+- A string request is source text, refused with `access` before any hook sees
+  it or the WAL records it. `.q.dispatch_sync` refuses a string from a restricted
+  caller the same way.
+- With `Q_HAVE_RESTRICT_FRAMES`, a request binds only in frames it opens
+  itself, so it cannot rebind a local of a frame the embedder has open while
+  it runs the poll.
+  [INTEGRATING.md](./docs/INTEGRATING.md#2-compile-qc-into-your-native-build)
+  says which cores set it.
+
+A `.q.on` hook is the embedder's code and runs trusted, so it can validate and
+persist an allowed update. With `Q_HAVE_RESTRICT_FRAMES` it also runs
+isolated: it sees its argument, its captures, its own frames and the globals,
+not the frames of the request that reached it. Its argument is still the
+peer's choice, and a restricted peer can hand it any call list, through the
+wire or `.q.dispatch_sync`. So a hook checks the head against the requests it
+knows and refuses the rest. It must never `eval` or `parse` its argument: that
+runs the peer's expression unrestricted. This is where it differs from the
+core, whose `.ipc.on.*` hooks run restricted (the core's
+`docs/docs/storage/ipc-hooks.md`, "Restricted Mode"). Restricted mode is an evaluation
 boundary, not authentication or transport encryption.
 
 A connected Q client (real Q `hopen`, or `q_connect`) sends a char-vector. The server evaluates it as **Rayfall** against the embedded runtime and returns the result Q-encoded.

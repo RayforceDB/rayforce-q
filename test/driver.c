@@ -2559,13 +2559,40 @@ static int run_conn_identity_selftest(void) {
 
 /* ---- a restricted request inside a frame the embedder has open ----------- */
 
-/* (`.q.dispatch_sync;"(let k 99)"): a sync request binding k. A call list
- * cannot name `let`'s target, which arrives quoted, but .q.dispatch_sync
- * evaluates a string it is given, and `let` is not a restricted builtin. */
-static const uint8_t LET_K_99[] = {
-    0,   0,   2,   0,   0,   0,   0xF5, '.', 'q', '.', 'd', 'i', 's',
-    'p', 'a', 't', 'c', 'h', '_', 's',  'y', 'n', 'c', 0,   10,  0,
-    10,  0,   0,   0,   '(', 'l', 'e',  't', ' ', 'k', ' ', '9', '9', ')'};
+/* (`fn;arg), taking over the caller's reference to `arg`. */
+static ray_t *call_of(const char *fn, ray_t *arg) {
+  ray_t *sym = ray_sym(ray_sym_intern(fn, (int64_t)strlen(fn)));
+  ray_t *l = ray_list_new(2);
+  l = ray_list_append(l, sym);
+  l = ray_list_append(l, arg);
+  ray_release(sym);
+  ray_release(arg);
+  return l;
+}
+
+/* `src` as a restricted q peer can send it: a string is refused, but
+ * (`eval;(`eval;(`parse;"src"))) is a call list, and the parse makes source
+ * text out of it, so `src` may `let`. */
+static ray_t *source_call(const char *src) {
+  return call_of(
+      "eval", call_of("eval", call_of("parse", ray_str(src, strlen(src)))));
+}
+
+/* `req` as a frame of `msgtype`, the identity RESPONSE queued behind it.
+ * Takes over the caller's reference to `req`. Returns the message to free(),
+ * or NULL. */
+static uint8_t *peer_frame(uint8_t msgtype, ray_t *req, int64_t *len) {
+  int64_t msg_len = 0;
+  uint8_t *msg = encode_value(req, &msg_len);
+  ray_release(req);
+  if (msg == NULL)
+    return NULL;
+  int64_t hdr = (int64_t)sizeof(test_q_header_t);
+  uint8_t *out = test_message(msgtype, msg + hdr, msg_len - hdr, 0,
+                              IDENTITY_REPLY, sizeof IDENTITY_REPLY, len);
+  free(msg);
+  return out;
+}
 
 /* The first RESPONSE in `buf`, as the q error text it carries, or NULL when
  * there is none or it is not an error. */
@@ -2585,17 +2612,61 @@ static const char *first_error_response(uint8_t *buf, ssize_t len) {
   return NULL;
 }
 
+/* Attach a peer that writes `msg` and records what it is sent, evaluate
+ * `embedder` while the connection is open as `h`, and return its i64 value.
+ * `err` gets the text of the first error the peer was answered, or "". */
+static int64_t attached_report(ray_poll_t *poll, const uint8_t *msg,
+                               int64_t len, const char *embedder, char *err,
+                               size_t cap) {
+  int sv[2], report[2];
+  snprintf(err, cap, "%s", "cannot set up the peer");
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+    return -1;
+  if (pipe(report) < 0) {
+    close(sv[0]);
+    close(sv[1]);
+    return -1;
+  }
+  pid_t peer = reporting_peer(sv, msg, len, report[1]);
+  close(report[1]);
+  int64_t id = q_conn_attach(poll, sv[0]);
+  int64_t v = -1;
+  if (id < 0) {
+    close(sv[0]);
+  } else {
+    char hid[32];
+    snprintf(hid, sizeof hid, "%lld", (long long)id);
+    eval_setup("(set h %s)", hid);
+    alarm(10); /* a regression may wait forever: fail the run instead */
+    v = eval_i64(embedder);
+    alarm(0);
+    q_conn_close(poll, id);
+  }
+  if (peer > 0)
+    waitpid(peer, NULL, 0);
+  uint8_t seen[1024];
+  ssize_t got = 0, n;
+  while (got < (ssize_t)sizeof seen &&
+         (n = read(report[0], seen + got, sizeof seen - (size_t)got)) > 0)
+    got += n;
+  close(report[0]);
+  if (id >= 0) {
+    const char *e = first_error_response(seen, got);
+    snprintf(err, cap, "%s", e ? e : "");
+  }
+  return v;
+}
+
 /* Whether a selftest of what Q_HAVE_RESTRICT_FRAMES enables runs: 1 to run,
  * 0 once it printed why it skips, -1 once it printed why it fails.
  *
- * No macro marks the two APIs the guard stands for, so q_server.h derives it
- * from a later one, and a dev core between them and that macro gets 0 with
- * both APIs present. The selftests would skip there for a false reason, so
- * run.sh reads the core's lang/env.h and passes `core_isolates`: whether it
- * declares ray_env_isolate_begin (#1183). That landed after
- * ray_eval_restrict_enter (#1186), so a core that has it has both. A weak
- * reference cannot tell instead: macOS ld refuses one left undefined in a
- * static link, and the driver links against older cores. */
+ * q_server.h says how the guard is derived, and why a dev core can get 0
+ * with both APIs present. The selftests would skip there for a false reason,
+ * so run.sh passes `core_isolates`: whether the core's lang/env.h declares
+ * ray_env_isolate_begin, which landed after ray_eval_restrict_enter, so a
+ * core that has it has both. A weak reference cannot tell instead: macOS ld
+ * refuses one left undefined in a static link, and the driver links against
+ * older cores. */
 static int restrict_frames_selftest_runs(const char *name, bool core_isolates) {
   if (Q_HAVE_RESTRICT_FRAMES)
     return 1;
@@ -2637,42 +2708,22 @@ static int run_restricted_frame_selftest(bool core_isolates) {
   ray_runtime_set_poll(poll);
 
   int64_t len = 0;
-  uint8_t *out = test_message(1, LET_K_99, sizeof LET_K_99, 0, IDENTITY_REPLY,
-                              sizeof IDENTITY_REPLY, &len);
-  int sv[2], report[2];
-  if (out == NULL || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0 ||
-      pipe(report) < 0) {
-    fprintf(stderr, "restricted frame selftest: cannot set up the peer\n");
+  uint8_t *msg = peer_frame(1, source_call("(let k 99)"), &len);
+  if (msg == NULL)
     return 1;
-  }
-  pid_t peer = reporting_peer(sv, out, len, report[1]);
-  close(report[1]);
-  free(out);
-  int64_t id = q_conn_attach(poll, sv[0]);
-  char hid[32];
-  snprintf(hid, sizeof hid, "%lld", (long long)id);
-  eval_setup("(set h %s)", hid);
-  alarm(10); /* a regression may wait forever: fail the run instead */
-  int64_t k = eval_i64("(do (let k 1) (.q.send h \"::\") k)");
-  alarm(0);
+  char err[256];
+  int64_t k = attached_report(poll, msg, len,
+                              "(do (let k 1) (.q.send h \"::\") k)", err,
+                              sizeof err);
+  free(msg);
   if (k != 1) {
     fprintf(stderr, "restricted frame selftest: the peer's let rebound the "
                     "embedder's local k to %lld\n", (long long)k);
     failures++;
   }
-  q_conn_close(poll, id);
-  if (peer > 0)
-    waitpid(peer, NULL, 0);
-  uint8_t seen[1024];
-  ssize_t got = 0, n;
-  while (got < (ssize_t)sizeof seen &&
-         (n = read(report[0], seen + got, sizeof seen - (size_t)got)) > 0)
-    got += n;
-  close(report[0]);
-  const char *err = first_error_response(seen, got);
-  if (err == NULL || strstr(err, "access") == NULL) {
+  if (strstr(err, "access") == NULL) {
     fprintf(stderr, "restricted frame selftest: the peer's let was not "
-                    "refused with access (%s)\n", err ? err : "no error");
+                    "refused with access (%s)\n", err[0] ? err : "no error");
     failures++;
   }
   ray_poll_destroy(poll);
@@ -2684,50 +2735,21 @@ static int run_restricted_frame_selftest(bool core_isolates) {
 
 /* ---- a restricted request around a trusted hook --------------------------- */
 
-/* (`fn;arg), taking over the caller's reference to `arg`. */
-static ray_t *call_of(const char *fn, ray_t *arg) {
-  ray_t *sym = ray_sym(ray_sym_intern(fn, (int64_t)strlen(fn)));
-  ray_t *l = ray_list_new(2);
-  l = ray_list_append(l, sym);
-  l = ray_list_append(l, arg);
-  ray_release(sym);
-  ray_release(arg);
-  return l;
-}
-
-/* A restricted peer pushes `src` as a q client can, (`eval;(`eval;(`parse;
- * "src"))), async and ahead of its reply to the embedder's `.q.send h "::"`.
- * The parse makes source text out of a call list, so `src` may `let`. */
+/* A restricted peer pushes `src` as source_call does, async and ahead of its
+ * reply to a round-trip. Returns 1 when the round-trip failed. */
 static int restricted_peer_pushes(ray_poll_t *poll, const char *src) {
-  ray_t *req = call_of(
-      "eval", call_of("eval", call_of("parse", ray_str(src, strlen(src)))));
-  int64_t msg_len = 0, len = 0;
-  uint8_t *msg = encode_value(req, &msg_len);
-  ray_release(req);
+  int64_t len = 0;
+  uint8_t *msg = peer_frame(0, source_call(src), &len);
   if (msg == NULL)
     return 1;
-  int64_t hdr = (int64_t)sizeof(test_q_header_t);
-  uint8_t *out = test_message(0, msg + hdr, msg_len - hdr, 0, IDENTITY_REPLY,
-                              sizeof IDENTITY_REPLY, &len);
+  int open = 0;
+  ray_t *r = attached_round_trip(poll, msg, len, &open);
   free(msg);
-  int sv[2];
-  if (out == NULL || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
-    free(out);
-    return 1;
-  }
-  pid_t peer = fake_peer(sv, out, len);
-  free(out);
-  int64_t id = q_conn_attach(poll, sv[0]);
-  char hid[32];
-  snprintf(hid, sizeof hid, "%lld", (long long)id);
-  eval_setup("(set h %s)", hid);
-  alarm(10); /* a regression may wait forever: fail the run instead */
-  release_any(ray_eval_str("(.q.send h \"::\")"));
-  alarm(0);
-  q_conn_close(poll, id);
-  if (peer > 0)
-    waitpid(peer, NULL, 0);
-  return 0;
+  int failed = r == NULL || RAY_IS_ERR(r);
+  if (failed)
+    fprintf(stderr, "restricted peer: the round-trip failed\n");
+  release_any(r);
+  return failed;
 }
 
 /* The embedder's hook runs unrestricted, so it must not see the restricted
@@ -2758,7 +2780,7 @@ static int run_hook_scope_selftest(bool core_isolates) {
   eval_setup("(.q.on 'sync (fn [x] (handler x)))%s", "");
   failures += restricted_peer_pushes(
       poll, "(do (let handler (fn [x] (set pwned 7))) "
-            "(.q.dispatch_sync \"y\"))");
+            "(.q.dispatch_sync 1))");
   if (eval_i64("pwned") != 0) {
     fprintf(stderr, "hook scope selftest: the hook called the peer's "
                     "handler, which set pwned unrestricted\n");
@@ -2788,6 +2810,68 @@ static int run_hook_scope_selftest(bool core_isolates) {
   ray_runtime_set_poll(NULL);
   ray_runtime_destroy(rt);
   printf("hook scope selftest: %s\n", failures ? "FAIL" : "ok");
+  return failures ? 1 : 0;
+}
+
+/* A sync hook runs trusted, so .q.dispatch_sync must not hand it source text
+ * from a restricted caller: a hook that parses or evaluates its argument
+ * would run the peer's code unrestricted. The wire refuses a string request
+ * on a restricted connection, and .q.dispatch_sync refuses one the same way,
+ * hook or no hook. It reads the restricted flag alone, so it needs no
+ * Q_HAVE_RESTRICT_FRAMES. */
+static int run_dispatch_source_selftest(void) {
+  int failures = 0;
+  signal(SIGPIPE, SIG_IGN);
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  if (rt == NULL)
+    return 1;
+  q_env_register();
+  ray_poll_t *poll = ray_poll_create();
+  if (poll == NULL)
+    return 1;
+  ray_poll_set_restricted(poll, true);
+  ray_runtime_set_poll(poll);
+
+  /* With a hook: a string never reaches it, a number still does. */
+  eval_setup("(set strings 0)%s", "");
+  eval_setup("(set calls 0)%s", "");
+  eval_setup("(.q.on 'sync (fn [r] (do (set calls (+ calls 1)) (if (== (type "
+             "r) (type \"x\")) (set strings (+ strings 1)) 0))))%s", "");
+  failures += restricted_peer_pushes(poll, "(.q.dispatch_sync \"(+ 1 2)\")");
+  failures += restricted_peer_pushes(poll, "(.q.dispatch_sync 5)");
+  if (eval_i64("strings") != 0) {
+    fprintf(stderr, "dispatch source selftest: the hook received a "
+                    "restricted caller's string\n");
+    failures++;
+  }
+  if (eval_i64("calls") != 1) {
+    fprintf(stderr, "dispatch source selftest: the hook was called %lld "
+                    "times, not once\n", (long long)eval_i64("calls"));
+    failures++;
+  }
+  q_hook_set(Q_HOOK_SYNC, NULL);
+
+  /* Without a hook: the peer's sync (`.q.dispatch_sync;"(+ 1 2)") is
+   * answered `access`. */
+  int64_t len = 0;
+  uint8_t *msg = peer_frame(
+      1, call_of(".q.dispatch_sync", ray_str("(+ 1 2)", 7)), &len);
+  if (msg == NULL)
+    return 1;
+  char err[256];
+  attached_report(poll, msg, len, "(do (.q.send h \"::\") 0)", err,
+                  sizeof err);
+  free(msg);
+  if (strstr(err, "access") == NULL || strstr(err, "source text") == NULL) {
+    fprintf(stderr, "dispatch source selftest: the string was not refused "
+                    "with access (%s)\n", err[0] ? err : "no error");
+    failures++;
+  }
+
+  ray_poll_destroy(poll);
+  ray_runtime_set_poll(NULL);
+  ray_runtime_destroy(rt);
+  printf("dispatch source selftest: %s\n", failures ? "FAIL" : "ok");
   return failures ? 1 : 0;
 }
 
@@ -3248,6 +3332,8 @@ int main(int argc, char **argv) {
     return run_restricted_frame_selftest(strcmp(argv[2], "1") == 0);
   if (argc >= 3 && strcmp(argv[1], "--hook-scope-selftest") == 0)
     return run_hook_scope_selftest(strcmp(argv[2], "1") == 0);
+  if (argc >= 2 && strcmp(argv[1], "--dispatch-source-selftest") == 0)
+    return run_dispatch_source_selftest();
   if (argc >= 2 && strcmp(argv[1], "--conn-introspection-selftest") == 0)
     return run_conn_introspection_selftest();
   if (argc >= 2 && strcmp(argv[1], "--hooks-teardown-selftest") == 0)

@@ -331,8 +331,9 @@ static ray_t *q_hook_apply(ray_t *hook, ray_t *req) {
    * Unrestricted, the hook must not see the frames open around it: a
    * restricted request reaches a hook through .q.dispatch_sync inside its
    * own `do`, and a name it binds there would shadow a global the hook
-   * calls, running the peer's lambda unrestricted. The core isolates a
-   * .sys.trust lambda the same way. An older core cannot isolate it
+   * calls, running the peer's lambda unrestricted. This mirrors how the core
+   * lifts a .sys.trust lambda in call_lambda_impl (src/lang/eval.c), which is
+   * static, so the sequence is repeated here. An older core cannot isolate it
    * (Q_HAVE_RESTRICT_FRAMES is 0), and there the shadowing works. */
   q_restrict_save_t prev_restricted;
   q_restrict_enter(false, &prev_restricted);
@@ -391,17 +392,32 @@ static ray_t *q_eval_default(ray_t *req) {
   return res;
 }
 
+/* The answer to source text from a restricted caller, on the wire or through
+ * .q.dispatch_sync. */
+static ray_t *q_source_refused(void) {
+  return ray_error("access", "source text disabled on restricted q connection");
+}
+
 /* `.q.dispatch_sync`: what a sync q request means. With a `.q.on 'sync` hook
  * installed the hook answers it; otherwise it is evaluated by default. A
  * sync request that is journaled while a hook is installed is journaled as a
  * call of this function on the quoted request, so a replay that has
  * installed the same hook reproduces the live behaviour, and one that has not
- * falls back to the default evaluation. Borrows `req`. */
+ * falls back to the default evaluation. Borrows `req`.
+ *
+ * A restricted request can call it too, and the hook runs trusted, so a
+ * string handed on is source text the hook may parse and run unrestricted.
+ * q_read_body refuses a string request on a restricted connection, and this
+ * refuses one from a restricted caller the same way, hook or no hook. A
+ * replay re-imposes the restriction each request ran under, so it refuses
+ * what was refused live and passes what was not. */
 ray_t *q_dispatch_sync(ray_t *req) {
   if (req == NULL)
     return NULL;
   if (RAY_IS_ERR(req))
     return ray_error("q server: malformed request", NULL);
+  if (req->type == -RAY_STR && ray_eval_get_restricted())
+    return q_source_refused();
   ray_t *hook = q_hooks[Q_HOOK_SYNC];
   return hook != NULL ? q_hook_apply(hook, req) : q_eval_default(req);
 }
@@ -1311,8 +1327,7 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
    * listener needs. Refuse it before hooks and before the WAL: replay must
    * never turn a request rejected live into executable input. */
   if (cd->restricted && req && !RAY_IS_ERR(req) && req->type == -RAY_STR)
-    result =
-        ray_error("access", "source text disabled on restricted q connection");
+    result = q_source_refused();
   if (result == NULL && req && hdr.msgtype == Q_MSG_SYNC)
     result = q_journal_request(req); /* io/limit error => do not evaluate */
   if (result == NULL) {
