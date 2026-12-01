@@ -55,8 +55,8 @@
  * 563a8260), which keeps a .q.on hook from seeing the request's frames. No
  * macro marks either API. RAY_POLL_AUTH_API (core #1215) landed after both,
  * so every core that defines RAY_POLL_AUTH_API has them, and it stands in. A
- * core without it gets 0. Define it yourself before including q_server.h to
- * override. */
+ * core without it gets 0, a dev core between #1183 and #1215 included. Define
+ * it yourself before including q_server.h to override; 1 needs #1183. */
 #ifndef Q_HAVE_RESTRICT_FRAMES
 #ifdef RAY_POLL_AUTH_API
 #define Q_HAVE_RESTRICT_FRAMES 1

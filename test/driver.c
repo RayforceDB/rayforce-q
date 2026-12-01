@@ -2585,6 +2585,34 @@ static const char *first_error_response(uint8_t *buf, ssize_t len) {
   return NULL;
 }
 
+/* Whether a selftest of what Q_HAVE_RESTRICT_FRAMES enables runs: 1 to run,
+ * 0 once it printed why it skips, -1 once it printed why it fails.
+ *
+ * No macro marks the two APIs the guard stands for, so q_server.h derives it
+ * from a later one, and a dev core between them and that macro gets 0 with
+ * both APIs present. The selftests would skip there for a false reason, so
+ * run.sh reads the core's lang/env.h and passes `core_isolates`: whether it
+ * declares ray_env_isolate_begin (#1183). That landed after
+ * ray_eval_restrict_enter (#1186), so a core that has it has both. A weak
+ * reference cannot tell instead: macOS ld refuses one left undefined in a
+ * static link, and the driver links against older cores. */
+static int restrict_frames_selftest_runs(const char *name, bool core_isolates) {
+  if (Q_HAVE_RESTRICT_FRAMES)
+    return 1;
+  if (core_isolates) {
+    fprintf(stderr,
+            "%s selftest: FAIL, the core has ray_eval_restrict_enter and "
+            "ray_env_isolate_begin but Q_HAVE_RESTRICT_FRAMES is 0: define "
+            "Q_HAVE_RESTRICT_FRAMES=1\n",
+            name);
+    return -1;
+  }
+  printf("%s selftest: skipped, the core lacks ray_env_isolate_begin (core "
+         "#1183), which Q_HAVE_RESTRICT_FRAMES needs\n",
+         name);
+  return 0;
+}
+
 /* A restricted connection's request can arrive while the embedder is inside
  * a frame: a sync .q.send inside a `do` pumps the poll, and the peer pushes a
  * request before its response. That request may bind only in frames it opens
@@ -2592,12 +2620,10 @@ static const char *first_error_response(uint8_t *buf, ssize_t len) {
  * keeps its value. A lambda's locals are not such a frame, so the probe opens
  * a `do`. An older core cannot record the open frames (Q_HAVE_RESTRICT_FRAMES
  * is 0): there the request binds, and the check is skipped. */
-static int run_restricted_frame_selftest(void) {
-  if (!Q_HAVE_RESTRICT_FRAMES) {
-    printf("restricted frame selftest: skipped, the core lacks "
-           "ray_eval_restrict_enter\n");
-    return 0;
-  }
+static int run_restricted_frame_selftest(bool core_isolates) {
+  int runs = restrict_frames_selftest_runs("restricted frame", core_isolates);
+  if (runs <= 0)
+    return runs < 0;
   int failures = 0;
   signal(SIGPIPE, SIG_IGN);
   ray_runtime_t *rt = ray_runtime_create(0, NULL);
@@ -2710,12 +2736,10 @@ static int restricted_peer_pushes(ray_poll_t *poll, const char *src) {
  * sees its captures, its own frames and the globals. An older core cannot
  * isolate the hook (Q_HAVE_RESTRICT_FRAMES is 0): there the peer's lambda
  * runs, and the check is skipped. */
-static int run_hook_scope_selftest(void) {
-  if (!Q_HAVE_RESTRICT_FRAMES) {
-    printf("hook scope selftest: skipped, the core lacks "
-           "ray_env_isolate_begin\n");
-    return 0;
-  }
+static int run_hook_scope_selftest(bool core_isolates) {
+  int runs = restrict_frames_selftest_runs("hook scope", core_isolates);
+  if (runs <= 0)
+    return runs < 0;
   int failures = 0;
   signal(SIGPIPE, SIG_IGN);
   ray_runtime_t *rt = ray_runtime_create(0, NULL);
@@ -3219,10 +3243,11 @@ int main(int argc, char **argv) {
     return run_partial_send_selftest();
   if (argc >= 2 && strcmp(argv[1], "--conn-identity-selftest") == 0)
     return run_conn_identity_selftest();
-  if (argc >= 2 && strcmp(argv[1], "--restricted-frame-selftest") == 0)
-    return run_restricted_frame_selftest();
-  if (argc >= 2 && strcmp(argv[1], "--hook-scope-selftest") == 0)
-    return run_hook_scope_selftest();
+  /* argv[2]: 1 when the core declares ray_env_isolate_begin, else 0 */
+  if (argc >= 3 && strcmp(argv[1], "--restricted-frame-selftest") == 0)
+    return run_restricted_frame_selftest(strcmp(argv[2], "1") == 0);
+  if (argc >= 3 && strcmp(argv[1], "--hook-scope-selftest") == 0)
+    return run_hook_scope_selftest(strcmp(argv[2], "1") == 0);
   if (argc >= 2 && strcmp(argv[1], "--conn-introspection-selftest") == 0)
     return run_conn_introspection_selftest();
   if (argc >= 2 && strcmp(argv[1], "--hooks-teardown-selftest") == 0)
