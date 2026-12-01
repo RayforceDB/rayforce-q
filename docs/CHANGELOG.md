@@ -35,14 +35,17 @@ against the same core, without a real q.
   with `Q_HAVE_RESTRICT_FRAMES` has. On an older core the shadowing still
   works. A hook also no longer sees the frames of embedder code that calls
   `.q.dispatch_sync` or pumps the poll inside a frame, trusted or not.
-- **`.q.dispatch_sync` refuses a string from a restricted caller.** A
-  restricted request could not send source text as a string, but it could
-  send the call list `(.q.dispatch_sync "(set x 1)")`, which handed the
-  string to the sync hook. A hook runs trusted, so one that parsed its
-  argument ran the peer's source unrestricted. `.q.dispatch_sync` now answers
-  a string from a restricted caller with the `access` error a string request
-  gets, with a hook installed or not. **Behaviour change** for a restricted
-  peer that relied on it without a hook, where the string ran restricted.
+- **`.q.dispatch_sync` refuses a string argument from a restricted
+  caller.** A restricted request could not send source text as a string,
+  but a call such as `(.q.dispatch_sync "(set x 1)")` handed the string to
+  the sync hook. A hook runs trusted, so one that parsed its argument ran
+  the peer's source unrestricted. `.q.dispatch_sync` now answers a string
+  argument from a restricted caller with the `access` error a string request
+  gets, with a hook installed or not. A string nested in a request still
+  reaches a hook as data: on the q wire a sync hook receives the whole
+  request. So a hook must not eval or parse its argument (README,
+  "Restricted connections"). **Behaviour change** for a restricted peer
+  that relied on it without a hook, where the string ran restricted.
   A WAL replay re-imposes each request's restriction, so it refuses what
   was refused live, and an unrestricted request replays as before.
 
