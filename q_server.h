@@ -51,10 +51,12 @@
 /* Q_HAVE_RESTRICT_FRAMES: 1 when the core has ray_eval_restrict_enter (core
  * #1186, 578c0500, first released in v3.5.0). With it a restricted request may
  * bind only in frames it opens itself, not in one the embedder has open while
- * it runs the poll. No macro marks that API. RAY_POLL_AUTH_API (core #1215)
- * landed after it, so every core that defines RAY_POLL_AUTH_API has it, and it
- * stands in. A core between the two gets 0. Define it yourself before
- * including q_server.h to override. */
+ * it runs the poll. The same guard covers ray_env_isolate_begin (core #1183,
+ * 563a8260), which keeps a .q.on hook from seeing the request's frames. No
+ * macro marks either API. RAY_POLL_AUTH_API (core #1215) landed after both,
+ * so every core that defines RAY_POLL_AUTH_API has them, and it stands in. A
+ * core without it gets 0. Define it yourself before including q_server.h to
+ * override. */
 #ifndef Q_HAVE_RESTRICT_FRAMES
 #ifdef RAY_POLL_AUTH_API
 #define Q_HAVE_RESTRICT_FRAMES 1
@@ -68,7 +70,8 @@
  * restricted mode with ray_poll_set_restricted(), each accepted connection
  * rejects source-text requests and evaluates expression lists with the core's
  * restricted builtins disabled. With Q_HAVE_RESTRICT_FRAMES such a request
- * also binds only in frames it opens itself. */
+ * also binds only in frames it opens itself, and a .q.on hook it reaches does
+ * not see them. */
 int64_t q_serve(ray_poll_t *poll, int port);
 
 /* Whether a serialized request of `size` bytes may be journaled: the core's

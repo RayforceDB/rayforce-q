@@ -45,6 +45,7 @@
 #include "core/sock.h" /* ray_sock_listen/accept/recv/send/close               */
 #include "core/timer.h" /* ray_time_now_ms                                     */
 #include "lang/eval.h" /* ray_eval, RAY_EVAL_LITERAL_FALLBACK                  */
+#include "lang/env.h" /* ray_env_isolate_begin/end: a hook sees no caller frame */
 #include "ops/ops.h" /* ray_is_lazy, ray_lazy_materialize                    */
 #include "lang/internal.h" /* call_fn1: invoke a hook lambda                   */
 #include "core/runtime.h" /* __VM: hooks need a VM on the stack              */
@@ -326,11 +327,26 @@ static ray_t *q_hook_apply(ray_t *hook, ray_t *req) {
   q_raise_clear();
   /* The peer's expression is untrusted; the hook the embedder installed is
    * not. Let it persist a decoded update even when this connection is
-   * restricted, then restore the enclosing state for nested dispatch. */
-  bool prev_restricted = ray_eval_get_restricted();
-  ray_eval_set_restricted(false);
+   * restricted, then restore the enclosing state for nested dispatch.
+   * Unrestricted, the hook must not see the frames open around it: a
+   * restricted request reaches a hook through .q.dispatch_sync inside its
+   * own `do`, and a name it binds there would shadow a global the hook
+   * calls, running the peer's lambda unrestricted. The core isolates a
+   * .sys.trust lambda the same way. An older core cannot isolate it
+   * (Q_HAVE_RESTRICT_FRAMES is 0), and there the shadowing works. */
+  q_restrict_save_t prev_restricted;
+  q_restrict_enter(false, &prev_restricted);
+#if Q_HAVE_RESTRICT_FRAMES
+  ray_query_state_t query;
+  ray_query_suspend(&query);
+  int32_t scope_base = ray_env_isolate_begin();
+#endif
   ray_t *res = q_call_hook(hook, req);
-  ray_eval_set_restricted(prev_restricted);
+#if Q_HAVE_RESTRICT_FRAMES
+  ray_env_isolate_end(scope_base);
+  ray_query_resume(&query);
+#endif
+  q_restrict_leave(&prev_restricted);
   return res;
 }
 

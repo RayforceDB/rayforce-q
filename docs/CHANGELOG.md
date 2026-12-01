@@ -7,7 +7,7 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
 Built and tested (`make test` with a real q, `make rayforce` and
 `make check-binary`) against core v3.5.0 (`61a56d8`). Core v3.5.0 gives a
 parse error a message, so a q client now receives `parse: unterminated list
-...` where it received `parse`. The fix below was tested with `make test`
+...` where it received `parse`. The fixes below were tested with `make test`
 against the same core, without a real q.
 
 ### Fixed
@@ -25,6 +25,15 @@ against the same core, without a real q.
   This needs a core with `ray_eval_restrict_enter`, which rayforce-q detects
   by `RAY_POLL_AUTH_API` (core #1215, after #1186) as `Q_HAVE_RESTRICT_FRAMES`.
   An older core keeps the old behaviour, so the v2.11.0 floor stands.
+- **A `.q.on` hook no longer sees the frames of the request that reached it.**
+  A hook runs unrestricted, and it ran inside the restricted request's frames.
+  A request such as `(do (let handler (fn [x] ...)) (.q.dispatch_sync "y"))`
+  shadowed the global `handler` a hook calls, and the peer's lambda ran
+  unrestricted. A hook now runs isolated, as the core runs a `.sys.trust`
+  lambda: it sees its arguments, its captures, its own frames and the
+  globals. This needs `ray_env_isolate_begin` (core #1183), which every core
+  with `Q_HAVE_RESTRICT_FRAMES` has. On an older core the shadowing still
+  works.
 
 ## [2.7.0]
 

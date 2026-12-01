@@ -2656,6 +2656,117 @@ static int run_restricted_frame_selftest(void) {
   return failures ? 1 : 0;
 }
 
+/* ---- a restricted request around a trusted hook --------------------------- */
+
+/* (`fn;arg), taking over the caller's reference to `arg`. */
+static ray_t *call_of(const char *fn, ray_t *arg) {
+  ray_t *sym = ray_sym(ray_sym_intern(fn, (int64_t)strlen(fn)));
+  ray_t *l = ray_list_new(2);
+  l = ray_list_append(l, sym);
+  l = ray_list_append(l, arg);
+  ray_release(sym);
+  ray_release(arg);
+  return l;
+}
+
+/* A restricted peer pushes `src` as a q client can, (`eval;(`eval;(`parse;
+ * "src"))), async and ahead of its reply to the embedder's `.q.send h "::"`.
+ * The parse makes source text out of a call list, so `src` may `let`. */
+static int restricted_peer_pushes(ray_poll_t *poll, const char *src) {
+  ray_t *req = call_of(
+      "eval", call_of("eval", call_of("parse", ray_str(src, strlen(src)))));
+  int64_t msg_len = 0, len = 0;
+  uint8_t *msg = encode_value(req, &msg_len);
+  ray_release(req);
+  if (msg == NULL)
+    return 1;
+  int64_t hdr = (int64_t)sizeof(test_q_header_t);
+  uint8_t *out = test_message(0, msg + hdr, msg_len - hdr, 0, IDENTITY_REPLY,
+                              sizeof IDENTITY_REPLY, &len);
+  free(msg);
+  int sv[2];
+  if (out == NULL || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+    free(out);
+    return 1;
+  }
+  pid_t peer = fake_peer(sv, out, len);
+  free(out);
+  int64_t id = q_conn_attach(poll, sv[0]);
+  char hid[32];
+  snprintf(hid, sizeof hid, "%lld", (long long)id);
+  eval_setup("(set h %s)", hid);
+  alarm(10); /* a regression may wait forever: fail the run instead */
+  release_any(ray_eval_str("(.q.send h \"::\")"));
+  alarm(0);
+  q_conn_close(poll, id);
+  if (peer > 0)
+    waitpid(peer, NULL, 0);
+  return 0;
+}
+
+/* The embedder's hook runs unrestricted, so it must not see the restricted
+ * request's frames: a `let` there would rebind a name the hook reads, and the
+ * peer's own lambda would run unrestricted under that name. The hook still
+ * sees its captures, its own frames and the globals. An older core cannot
+ * isolate the hook (Q_HAVE_RESTRICT_FRAMES is 0): there the peer's lambda
+ * runs, and the check is skipped. */
+static int run_hook_scope_selftest(void) {
+  if (!Q_HAVE_RESTRICT_FRAMES) {
+    printf("hook scope selftest: skipped, the core lacks "
+           "ray_env_isolate_begin\n");
+    return 0;
+  }
+  int failures = 0;
+  signal(SIGPIPE, SIG_IGN);
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  if (rt == NULL)
+    return 1;
+  q_env_register();
+  ray_poll_t *poll = ray_poll_create();
+  if (poll == NULL)
+    return 1;
+  ray_poll_set_restricted(poll, true);
+  ray_runtime_set_poll(poll);
+
+  eval_setup("(set pwned 0)%s", "");
+  eval_setup("(set calls 0)%s", "");
+  eval_setup("(set handler (fn [x] (set calls (+ calls 1))))%s", "");
+  eval_setup("(.q.on 'sync (fn [x] (handler x)))%s", "");
+  failures += restricted_peer_pushes(
+      poll, "(do (let handler (fn [x] (set pwned 7))) "
+            "(.q.dispatch_sync \"y\"))");
+  if (eval_i64("pwned") != 0) {
+    fprintf(stderr, "hook scope selftest: the hook called the peer's "
+                    "handler, which set pwned unrestricted\n");
+    failures++;
+  }
+  if (eval_i64("calls") != 1) {
+    fprintf(stderr, "hook scope selftest: the hook did not call the global "
+                    "handler\n");
+    failures++;
+  }
+
+  /* 100 + (handler 5): a capture, a global function and the hook's own let */
+  eval_setup("(set seen 0)%s", "");
+  eval_setup("(set handler (fn [x] (* x 2)))%s", "");
+  eval_setup("(.q.on 'sync ((fn [b] (fn [x] (do (let y (handler x)) "
+             "(set seen (+ b y))))) 100))%s", "");
+  failures += restricted_peer_pushes(poll, "(.q.dispatch_sync 5)");
+  int64_t seen = eval_i64("seen");
+  if (seen != 110) {
+    fprintf(stderr, "hook scope selftest: the hook set seen to %lld, not "
+                    "110\n", (long long)seen);
+    failures++;
+  }
+
+  q_hook_set(Q_HOOK_SYNC, NULL);
+  ray_poll_destroy(poll);
+  ray_runtime_set_poll(NULL);
+  ray_runtime_destroy(rt);
+  printf("hook scope selftest: %s\n", failures ? "FAIL" : "ok");
+  return failures ? 1 : 0;
+}
+
 /* ---- partial writes ------------------------------------------------------- */
 
 /* A connected socketpair whose send side holds only a few KiB, so a large
@@ -3110,6 +3221,8 @@ int main(int argc, char **argv) {
     return run_conn_identity_selftest();
   if (argc >= 2 && strcmp(argv[1], "--restricted-frame-selftest") == 0)
     return run_restricted_frame_selftest();
+  if (argc >= 2 && strcmp(argv[1], "--hook-scope-selftest") == 0)
+    return run_hook_scope_selftest();
   if (argc >= 2 && strcmp(argv[1], "--conn-introspection-selftest") == 0)
     return run_conn_introspection_selftest();
   if (argc >= 2 && strcmp(argv[1], "--hooks-teardown-selftest") == 0)

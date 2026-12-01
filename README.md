@@ -181,7 +181,11 @@ source strings are rejected, and expression lists cannot call builtins marked
 request also binds only in frames it opens itself, so it cannot rebind a local
 of a frame the embedder has open while it runs the poll. A handler installed
 locally with `.q.on` remains trusted and receives the decoded request as data,
-so it can validate and persist an allowed update. This is an evaluation
-boundary, not authentication or transport encryption.
+so it can validate and persist an allowed update. On that core the handler
+sees only its own frames and the globals, so a request that reaches it through
+`.q.dispatch_sync` cannot shadow a name it reads. On an older core it can: a
+request's `let` of a function the handler calls runs the peer's function
+unrestricted. This is an evaluation boundary, not authentication or transport
+encryption.
 
 A connected Q client (real Q `hopen`, or `q_connect`) sends a char-vector. The server evaluates it as **Rayfall** against the embedded runtime and returns the result Q-encoded.

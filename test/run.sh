@@ -120,6 +120,9 @@ echo "running connection identity selftest..."
 echo "running restricted frame selftest..."
 "$DRIVER" --restricted-frame-selftest
 
+echo "running hook scope selftest..."
+"$DRIVER" --hook-scope-selftest
+
 echo "running connection introspection selftest..."
 "$DRIVER" --conn-introspection-selftest
 
