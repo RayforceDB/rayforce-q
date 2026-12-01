@@ -177,9 +177,11 @@ void    q_hooks_release(void);              /* release every hook; heap still al
 For an untrusted Q peer, call `ray_poll_set_restricted(poll, true)` before
 `q_serve` or `q_conn_attach`. Each connection snapshots that setting: pushed
 source strings are rejected, and expression lists cannot call builtins marked
-`RAY_FN_RESTRICTED`. A handler installed locally with `.q.on` remains trusted
-and receives the decoded request as data, so it can validate and persist an
-allowed update. This is an evaluation boundary, not authentication or
-transport encryption.
+`RAY_FN_RESTRICTED`. On a core with `ray_eval_restrict_enter` (v3.5.0) a
+request also binds only in frames it opens itself, so it cannot rebind a local
+of a frame the embedder has open while it runs the poll. A handler installed
+locally with `.q.on` remains trusted and receives the decoded request as data,
+so it can validate and persist an allowed update. This is an evaluation
+boundary, not authentication or transport encryption.
 
 A connected Q client (real Q `hopen`, or `q_connect`) sends a char-vector. The server evaluates it as **Rayfall** against the embedded runtime and returns the result Q-encoded.

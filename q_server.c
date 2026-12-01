@@ -84,6 +84,29 @@ static void q_raise_clear(void) {
     ray_raise_clear();
 }
 
+/* A frame is evaluated in its connection's restriction. The embedder may be
+ * inside a frame of its own when it runs the poll (a handler's .q.send pumps
+ * the loop until its reply), so the frames already open are recorded as not
+ * the request's: the core then refuses a restricted `let` into them, as it
+ * does into the global frame. An older core can set the flag alone, and there
+ * a restricted request binds into the embedder's open frame. */
+#if Q_HAVE_RESTRICT_FRAMES
+typedef ray_restrict_save_t q_restrict_save_t;
+#define q_restrict_enter ray_eval_restrict_enter
+#define q_restrict_leave ray_eval_restrict_leave
+#else
+typedef struct {
+  bool restricted;
+} q_restrict_save_t;
+static void q_restrict_enter(bool on, q_restrict_save_t *s) {
+  s->restricted = ray_eval_get_restricted();
+  ray_eval_set_restricted(on);
+}
+static void q_restrict_leave(const q_restrict_save_t *s) {
+  ray_eval_set_restricted(s->restricted);
+}
+#endif
+
 /* Wire header — must match q.c byte-for-byte */
 typedef struct {
   uint8_t endianness; /* 1 = little-endian                              */
@@ -1262,8 +1285,8 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   uint64_t gen = cd->gen; /* the handler may close this connection */
   int64_t prev_handle = q_current_handle;
   q_current_handle = id; /* inbound and outbound alike */
-  bool prev_restricted = ray_eval_get_restricted();
-  ray_eval_set_restricted(cd->restricted != 0);
+  q_restrict_save_t prev_restricted;
+  q_restrict_enter(cd->restricted != 0, &prev_restricted);
   ray_t *result = NULL;
   int evaluated = 0; /* result came from evaluating req */
   int journaled = req && !RAY_IS_ERR(req) && hdr.msgtype == Q_MSG_SYNC &&
@@ -1292,7 +1315,7 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
     ray_ipc_set_auto_journal_eval(prev_scope);
 #endif
   }
-  ray_eval_set_restricted(prev_restricted);
+  q_restrict_leave(&prev_restricted);
   q_current_handle = prev_handle;
   if (req)
     q_release_any(req);

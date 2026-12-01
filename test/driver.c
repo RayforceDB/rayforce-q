@@ -1781,8 +1781,10 @@ static uint8_t *truncated_push(int compress, const uint8_t *tail,
 
 /* Fork a peer on sv[1] that writes `out`, then reads until the other end
  * closes and answers nothing. A RESPONSE the test needs is queued in `out`,
- * since a response need not wait for its request. Returns its pid, or -1. */
-static pid_t fake_peer(int sv[2], const uint8_t *out, int64_t len) {
+ * since a response need not wait for its request. What it reads goes to
+ * `report` unless that is -1. Returns its pid, or -1. */
+static pid_t reporting_peer(int sv[2], const uint8_t *out, int64_t len,
+                            int report) {
   pid_t pid = fork();
   if (pid == 0) {
     signal(SIGPIPE, SIG_IGN);
@@ -1796,12 +1798,18 @@ static pid_t fake_peer(int sv[2], const uint8_t *out, int64_t len) {
       sent += n;
     }
     uint8_t sink[4096];
-    while (recv(sv[1], sink, sizeof sink, 0) > 0)
-      ;
+    ssize_t n;
+    while ((n = recv(sv[1], sink, sizeof sink, 0)) > 0)
+      if (report >= 0 && write(report, sink, (size_t)n) != n)
+        _exit(1);
     _exit(0);
   }
   close(sv[1]);
   return pid;
+}
+
+static pid_t fake_peer(int sv[2], const uint8_t *out, int64_t len) {
+  return reporting_peer(sv, out, len, -1);
 }
 
 /* The plain client reads `msg`, a RESPONSE holding the big vector, through
@@ -2549,6 +2557,105 @@ static int run_conn_identity_selftest(void) {
   return failures ? 1 : 0;
 }
 
+/* ---- a restricted request inside a frame the embedder has open ----------- */
+
+/* (`.q.dispatch_sync;"(let k 99)"): a sync request binding k. A call list
+ * cannot name `let`'s target, which arrives quoted, but .q.dispatch_sync
+ * evaluates a string it is given, and `let` is not a restricted builtin. */
+static const uint8_t LET_K_99[] = {
+    0,   0,   2,   0,   0,   0,   0xF5, '.', 'q', '.', 'd', 'i', 's',
+    'p', 'a', 't', 'c', 'h', '_', 's',  'y', 'n', 'c', 0,   10,  0,
+    10,  0,   0,   0,   '(', 'l', 'e',  't', ' ', 'k', ' ', '9', '9', ')'};
+
+/* The first RESPONSE in `buf`, as the q error text it carries, or NULL when
+ * there is none or it is not an error. */
+static const char *first_error_response(uint8_t *buf, ssize_t len) {
+  for (ssize_t at = 0; at + 8 <= len;) {
+    uint32_t size;
+    memcpy(&size, buf + at + 4, sizeof size);
+    if (size < 8 || at + (ssize_t)size > len)
+      return NULL;
+    if (buf[at + 1] == 2) {
+      if (size < 10 || buf[at + 8] != 0x80 || buf[at + size - 1] != 0)
+        return NULL;
+      return (const char *)buf + at + 9;
+    }
+    at += size;
+  }
+  return NULL;
+}
+
+/* A restricted connection's request can arrive while the embedder is inside
+ * a frame: a sync .q.send inside a `do` pumps the poll, and the peer pushes a
+ * request before its response. That request may bind only in frames it opens
+ * itself, so its `let` is refused with `access` and the embedder's local
+ * keeps its value. A lambda's locals are not such a frame, so the probe opens
+ * a `do`. An older core cannot record the open frames (Q_HAVE_RESTRICT_FRAMES
+ * is 0): there the request binds, and the check is skipped. */
+static int run_restricted_frame_selftest(void) {
+  if (!Q_HAVE_RESTRICT_FRAMES) {
+    printf("restricted frame selftest: skipped, the core lacks "
+           "ray_eval_restrict_enter\n");
+    return 0;
+  }
+  int failures = 0;
+  signal(SIGPIPE, SIG_IGN);
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  if (rt == NULL)
+    return 1;
+  q_env_register();
+  ray_poll_t *poll = ray_poll_create();
+  if (poll == NULL)
+    return 1;
+  ray_poll_set_restricted(poll, true);
+  ray_runtime_set_poll(poll);
+
+  int64_t len = 0;
+  uint8_t *out = test_message(1, LET_K_99, sizeof LET_K_99, 0, IDENTITY_REPLY,
+                              sizeof IDENTITY_REPLY, &len);
+  int sv[2], report[2];
+  if (out == NULL || socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0 ||
+      pipe(report) < 0) {
+    fprintf(stderr, "restricted frame selftest: cannot set up the peer\n");
+    return 1;
+  }
+  pid_t peer = reporting_peer(sv, out, len, report[1]);
+  close(report[1]);
+  free(out);
+  int64_t id = q_conn_attach(poll, sv[0]);
+  char hid[32];
+  snprintf(hid, sizeof hid, "%lld", (long long)id);
+  eval_setup("(set h %s)", hid);
+  alarm(10); /* a regression may wait forever: fail the run instead */
+  int64_t k = eval_i64("(do (let k 1) (.q.send h \"::\") k)");
+  alarm(0);
+  if (k != 1) {
+    fprintf(stderr, "restricted frame selftest: the peer's let rebound the "
+                    "embedder's local k to %lld\n", (long long)k);
+    failures++;
+  }
+  q_conn_close(poll, id);
+  if (peer > 0)
+    waitpid(peer, NULL, 0);
+  uint8_t seen[1024];
+  ssize_t got = 0, n;
+  while (got < (ssize_t)sizeof seen &&
+         (n = read(report[0], seen + got, sizeof seen - (size_t)got)) > 0)
+    got += n;
+  close(report[0]);
+  const char *err = first_error_response(seen, got);
+  if (err == NULL || strstr(err, "access") == NULL) {
+    fprintf(stderr, "restricted frame selftest: the peer's let was not "
+                    "refused with access (%s)\n", err ? err : "no error");
+    failures++;
+  }
+  ray_poll_destroy(poll);
+  ray_runtime_set_poll(NULL);
+  ray_runtime_destroy(rt);
+  printf("restricted frame selftest: %s\n", failures ? "FAIL" : "ok");
+  return failures ? 1 : 0;
+}
+
 /* ---- partial writes ------------------------------------------------------- */
 
 /* A connected socketpair whose send side holds only a few KiB, so a large
@@ -3001,6 +3108,8 @@ int main(int argc, char **argv) {
     return run_partial_send_selftest();
   if (argc >= 2 && strcmp(argv[1], "--conn-identity-selftest") == 0)
     return run_conn_identity_selftest();
+  if (argc >= 2 && strcmp(argv[1], "--restricted-frame-selftest") == 0)
+    return run_restricted_frame_selftest();
   if (argc >= 2 && strcmp(argv[1], "--conn-introspection-selftest") == 0)
     return run_conn_introspection_selftest();
   if (argc >= 2 && strcmp(argv[1], "--hooks-teardown-selftest") == 0)

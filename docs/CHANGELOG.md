@@ -5,9 +5,26 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
 ## [Unreleased]
 
 Built and tested (`make test` with a real q, `make rayforce` and
-`make check-binary`) against core v3.5.0 (`61a56d8`). No source change was
-needed. Core v3.5.0 gives a parse error a message, so a q client now receives
-`parse: unterminated list ...` where it received `parse`.
+`make check-binary`) against core v3.5.0 (`61a56d8`). Core v3.5.0 gives a
+parse error a message, so a q client now receives `parse: unterminated list
+...` where it received `parse`. The fix below was tested with `make test`
+against the same core, without a real q.
+
+### Fixed
+
+- **A restricted q request no longer binds into a frame the embedder has
+  open.** The q listener and `q_conn_attach` set the core's restricted flag
+  for a restricted connection's frame, but did not record the frames already
+  open, as the core's own IPC does with `ray_eval_restrict_enter` (core #1186).
+  So when the embedder ran the poll from inside a frame, such as a
+  `(do (let k 1) (.q.send h ...) k)` whose peer pushed a request before its
+  reply, that request's `let`, reached through `.q.dispatch_sync` with source
+  text, rebound `k`. The frame is now evaluated through
+  `ray_eval_restrict_enter` / `ray_eval_restrict_leave`, and such a `let`
+  fails with `access`. A `.q.on` hook still runs unrestricted.
+  This needs a core with `ray_eval_restrict_enter`, which rayforce-q detects
+  by `RAY_POLL_AUTH_API` (core #1215, after #1186) as `Q_HAVE_RESTRICT_FRAMES`.
+  An older core keeps the old behaviour, so the v2.11.0 floor stands.
 
 ## [2.7.0]
 
