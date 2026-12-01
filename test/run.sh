@@ -117,6 +117,20 @@ echo "running read-only allow-list selftest..."
 echo "running connection identity selftest..."
 "$DRIVER" --conn-identity-selftest
 
+# Whether the core has the APIs Q_HAVE_RESTRICT_FRAMES stands for, which no
+# macro marks: the driver fails these selftests when it does and the guard is 0.
+CORE_ISOLATES=0
+grep -q ray_env_isolate_begin "${CORE_SRC:-/nonexistent}/lang/env.h" 2>/dev/null && CORE_ISOLATES=1
+
+echo "running restricted frame selftest..."
+"$DRIVER" --restricted-frame-selftest "$CORE_ISOLATES"
+
+echo "running hook scope selftest..."
+"$DRIVER" --hook-scope-selftest "$CORE_ISOLATES"
+
+echo "running dispatch source selftest..."
+"$DRIVER" --dispatch-source-selftest
+
 echo "running connection introspection selftest..."
 "$DRIVER" --conn-introspection-selftest
 

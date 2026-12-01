@@ -31,6 +31,20 @@ against. Its requirements:
   reaches the q client as its bare category (`'domain`), every other error
   still carries its message. `q.c` and `q_server.c` need `core/runtime.h` on
   the include path (`ray_error_msg`).
+- Keeping a restricted request's `let` out of the frames the embedder has open
+  needs `ray_eval_restrict_enter` (core #1186, v3.5.0), and hiding those
+  frames from a `.q.on` hook needs `ray_env_isolate_begin` (core #1183). No
+  macro marks either, so `q_server.h` sets `Q_HAVE_RESTRICT_FRAMES` from
+  `RAY_POLL_AUTH_API` (core #1215), which came after both. A dev core between
+  #1183 (563a8260) and #1215 has both APIs and still gets 0: define
+  `Q_HAVE_RESTRICT_FRAMES=1` yourself there. Forcing 1 needs #1183, which
+  landed after #1186: a core with #1186 alone fails to compile. `make test`
+  fails its restricted-frame selftests when the core's `lang/env.h` declares
+  `ray_env_isolate_begin` and the guard is 0.
+  With 0, `q_server.c` sets the restricted flag alone, as before. A restricted
+  request evaluated while the embedder is inside a frame can then bind into
+  it, and one that reaches a hook through `.q.dispatch_sync` can shadow a
+  function the hook calls, which then runs unrestricted.
 - q timespan support needs a core whose `rayforce.h` declares `RAY_TIMESPAN`
   (v3.0.1 is the first release; v2.11.x lacks it). `q.h` detects it with
   `#ifdef RAY_TIMESPAN` and sets `Q_HAVE_TIMESPAN` to 1 or 0 (define it yourself

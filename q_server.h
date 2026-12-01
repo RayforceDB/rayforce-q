@@ -48,11 +48,30 @@
 
 #include <stdint.h>
 
+/* Q_HAVE_RESTRICT_FRAMES: 1 when the core has ray_eval_restrict_enter (core
+ * #1186, 578c0500, first released in v3.5.0). With it a restricted request may
+ * bind only in frames it opens itself, not in one the embedder has open while
+ * it runs the poll. The same guard covers ray_env_isolate_begin (core #1183,
+ * 563a8260), which keeps a .q.on hook from seeing the request's frames. No
+ * macro marks either API. RAY_POLL_AUTH_API (core #1215) landed after both,
+ * so every core that defines RAY_POLL_AUTH_API has them, and it stands in. A
+ * core without it gets 0, a dev core between #1183 and #1215 included. Define
+ * it yourself before including q_server.h to override; 1 needs #1183. */
+#ifndef Q_HAVE_RESTRICT_FRAMES
+#ifdef RAY_POLL_AUTH_API
+#define Q_HAVE_RESTRICT_FRAMES 1
+#else
+#define Q_HAVE_RESTRICT_FRAMES 0
+#endif
+#endif
+
 /* Register a Q-protocol listener on `poll`, bound to TCP `port`. Returns the
  * poll selector id (>= 0) on success, or -1 on failure. If the poll was put in
  * restricted mode with ray_poll_set_restricted(), each accepted connection
  * rejects source-text requests and evaluates expression lists with the core's
- * restricted builtins disabled. */
+ * restricted builtins disabled. With Q_HAVE_RESTRICT_FRAMES such a request
+ * also binds only in frames it opens itself, and a .q.on hook it reaches does
+ * not see them. */
 int64_t q_serve(ray_poll_t *poll, int port);
 
 /* Whether a serialized request of `size` bytes may be journaled: the core's
@@ -194,7 +213,9 @@ void q_readonly_forget(void);
  * journaled as (.q.dispatch_sync (quote <request>)), so `.log.replay` runs the
  * request through whichever hook is installed then: install the hooks before
  * replaying (the application loads its code, `.q.on` included, first), or the
- * replay evaluates the requests by default. */
+ * replay evaluates the requests by default. A string from a restricted caller
+ * is refused with `access`, as a string request on a restricted connection
+ * is: the hook runs trusted and must not receive source text. */
 ray_t *q_dispatch_sync(ray_t *req);
 
 /* Tests only: make the next allocation of an unsent reply/post tail fail. */

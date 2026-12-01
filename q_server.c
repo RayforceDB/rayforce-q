@@ -45,6 +45,7 @@
 #include "core/sock.h" /* ray_sock_listen/accept/recv/send/close               */
 #include "core/timer.h" /* ray_time_now_ms                                     */
 #include "lang/eval.h" /* ray_eval, RAY_EVAL_LITERAL_FALLBACK                  */
+#include "lang/env.h" /* ray_env_isolate_begin/end: a hook sees no caller frame */
 #include "ops/ops.h" /* ray_is_lazy, ray_lazy_materialize                    */
 #include "lang/internal.h" /* call_fn1: invoke a hook lambda                   */
 #include "core/runtime.h" /* __VM: hooks need a VM on the stack              */
@@ -83,6 +84,29 @@ static void q_raise_clear(void) {
   if (Q_HAVE_RAISE(ray_raise_clear))
     ray_raise_clear();
 }
+
+/* A frame is evaluated in its connection's restriction. The embedder may be
+ * inside a frame of its own when it runs the poll (a handler's .q.send pumps
+ * the loop until its reply), so the frames already open are recorded as not
+ * the request's: the core then refuses a restricted `let` into them, as it
+ * does into the global frame. An older core can set the flag alone, and there
+ * a restricted request binds into the embedder's open frame. */
+#if Q_HAVE_RESTRICT_FRAMES
+typedef ray_restrict_save_t q_restrict_save_t;
+#define q_restrict_enter ray_eval_restrict_enter
+#define q_restrict_leave ray_eval_restrict_leave
+#else
+typedef struct {
+  bool restricted;
+} q_restrict_save_t;
+static void q_restrict_enter(bool on, q_restrict_save_t *s) {
+  s->restricted = ray_eval_get_restricted();
+  ray_eval_set_restricted(on);
+}
+static void q_restrict_leave(const q_restrict_save_t *s) {
+  ray_eval_set_restricted(s->restricted);
+}
+#endif
 
 /* Wire header — must match q.c byte-for-byte */
 typedef struct {
@@ -303,11 +327,27 @@ static ray_t *q_hook_apply(ray_t *hook, ray_t *req) {
   q_raise_clear();
   /* The peer's expression is untrusted; the hook the embedder installed is
    * not. Let it persist a decoded update even when this connection is
-   * restricted, then restore the enclosing state for nested dispatch. */
-  bool prev_restricted = ray_eval_get_restricted();
-  ray_eval_set_restricted(false);
+   * restricted, then restore the enclosing state for nested dispatch.
+   * Unrestricted, the hook must not see the frames open around it: a
+   * restricted request reaches a hook through .q.dispatch_sync inside its
+   * own `do`, and a name it binds there would shadow a global the hook
+   * calls, running the peer's lambda unrestricted. This mirrors how the core
+   * lifts a .sys.trust lambda in call_lambda_impl (src/lang/eval.c), which is
+   * static, so the sequence is repeated here. An older core cannot isolate it
+   * (Q_HAVE_RESTRICT_FRAMES is 0), and there the shadowing works. */
+  q_restrict_save_t prev_restricted;
+  q_restrict_enter(false, &prev_restricted);
+#if Q_HAVE_RESTRICT_FRAMES
+  ray_query_state_t query;
+  ray_query_suspend(&query);
+  int32_t scope_base = ray_env_isolate_begin();
+#endif
   ray_t *res = q_call_hook(hook, req);
-  ray_eval_set_restricted(prev_restricted);
+#if Q_HAVE_RESTRICT_FRAMES
+  ray_env_isolate_end(scope_base);
+  ray_query_resume(&query);
+#endif
+  q_restrict_leave(&prev_restricted);
   return res;
 }
 
@@ -352,17 +392,32 @@ static ray_t *q_eval_default(ray_t *req) {
   return res;
 }
 
+/* The answer to source text from a restricted caller, on the wire or through
+ * .q.dispatch_sync. */
+static ray_t *q_source_refused(void) {
+  return ray_error("access", "source text disabled on restricted q connection");
+}
+
 /* `.q.dispatch_sync`: what a sync q request means. With a `.q.on 'sync` hook
  * installed the hook answers it; otherwise it is evaluated by default. A
  * sync request that is journaled while a hook is installed is journaled as a
  * call of this function on the quoted request, so a replay that has
  * installed the same hook reproduces the live behaviour, and one that has not
- * falls back to the default evaluation. Borrows `req`. */
+ * falls back to the default evaluation. Borrows `req`.
+ *
+ * A restricted request can call it too, and the hook runs trusted, so a
+ * string handed on is source text the hook may parse and run unrestricted.
+ * q_read_body refuses a string request on a restricted connection, and this
+ * refuses one from a restricted caller the same way, hook or no hook. A
+ * replay re-imposes the restriction each request ran under, so it refuses
+ * what was refused live and passes what was not. */
 ray_t *q_dispatch_sync(ray_t *req) {
   if (req == NULL)
     return NULL;
   if (RAY_IS_ERR(req))
     return ray_error("q server: malformed request", NULL);
+  if (req->type == -RAY_STR && ray_eval_get_restricted())
+    return q_source_refused();
   ray_t *hook = q_hooks[Q_HOOK_SYNC];
   return hook != NULL ? q_hook_apply(hook, req) : q_eval_default(req);
 }
@@ -1262,8 +1317,8 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   uint64_t gen = cd->gen; /* the handler may close this connection */
   int64_t prev_handle = q_current_handle;
   q_current_handle = id; /* inbound and outbound alike */
-  bool prev_restricted = ray_eval_get_restricted();
-  ray_eval_set_restricted(cd->restricted != 0);
+  q_restrict_save_t prev_restricted;
+  q_restrict_enter(cd->restricted != 0, &prev_restricted);
   ray_t *result = NULL;
   int evaluated = 0; /* result came from evaluating req */
   int journaled = req && !RAY_IS_ERR(req) && hdr.msgtype == Q_MSG_SYNC &&
@@ -1272,8 +1327,7 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
    * listener needs. Refuse it before hooks and before the WAL: replay must
    * never turn a request rejected live into executable input. */
   if (cd->restricted && req && !RAY_IS_ERR(req) && req->type == -RAY_STR)
-    result =
-        ray_error("access", "source text disabled on restricted q connection");
+    result = q_source_refused();
   if (result == NULL && req && hdr.msgtype == Q_MSG_SYNC)
     result = q_journal_request(req); /* io/limit error => do not evaluate */
   if (result == NULL) {
@@ -1292,7 +1346,7 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
     ray_ipc_set_auto_journal_eval(prev_scope);
 #endif
   }
-  ray_eval_set_restricted(prev_restricted);
+  q_restrict_leave(&prev_restricted);
   q_current_handle = prev_handle;
   if (req)
     q_release_any(req);

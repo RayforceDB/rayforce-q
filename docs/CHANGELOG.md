@@ -5,9 +5,49 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
 ## [Unreleased]
 
 Built and tested (`make test` with a real q, `make rayforce` and
-`make check-binary`) against core v3.5.0 (`61a56d8`). No source change was
-needed. Core v3.5.0 gives a parse error a message, so a q client now receives
-`parse: unterminated list ...` where it received `parse`.
+`make check-binary`) against core v3.5.0 (`61a56d8`). Core v3.5.0 gives a
+parse error a message, so a q client now receives `parse: unterminated list
+...` where it received `parse`. The fixes below were tested with `make test`
+against the same core, without a real q.
+
+### Fixed
+
+- **A restricted q request no longer binds into a frame the embedder has
+  open.** The q listener and `q_conn_attach` set the core's restricted flag
+  for a restricted connection's frame, but did not record the frames already
+  open, as the core's own IPC does with `ray_eval_restrict_enter` (core #1186).
+  So when the embedder ran the poll from inside a frame, such as a
+  `(do (let k 1) (.q.send h ...) k)` whose peer pushed a request before its
+  reply, that request's `let`, reached through `.q.dispatch_sync` with source
+  text, rebound `k`. The frame is now evaluated through
+  `ray_eval_restrict_enter` / `ray_eval_restrict_leave`, and such a `let`
+  fails with `access`. A `.q.on` hook still runs unrestricted.
+  This needs a core with `ray_eval_restrict_enter`, which rayforce-q detects
+  by `RAY_POLL_AUTH_API` (core #1215, after #1186) as `Q_HAVE_RESTRICT_FRAMES`.
+  An older core keeps the old behaviour, so the v2.11.0 floor stands.
+- **A `.q.on` hook no longer sees the frames of the request that reached it.**
+  A hook runs unrestricted, and it ran inside the restricted request's frames.
+  A request such as `(do (let handler (fn [x] ...)) (.q.dispatch_sync "y"))`
+  shadowed the global `handler` a hook calls, and the peer's lambda ran
+  unrestricted. A hook now runs isolated, as the core runs a `.sys.trust`
+  lambda: it sees its arguments, its captures, its own frames and the
+  globals. This needs `ray_env_isolate_begin` (core #1183), which every core
+  with `Q_HAVE_RESTRICT_FRAMES` has. On an older core the shadowing still
+  works. A hook also no longer sees the frames of embedder code that calls
+  `.q.dispatch_sync` or pumps the poll inside a frame, trusted or not.
+- **`.q.dispatch_sync` refuses a string argument from a restricted
+  caller.** A restricted request could not send source text as a string,
+  but a call such as `(.q.dispatch_sync "(set x 1)")` handed the string to
+  the sync hook. A hook runs trusted, so one that parsed its argument ran
+  the peer's source unrestricted. `.q.dispatch_sync` now answers a string
+  argument from a restricted caller with the `access` error a string request
+  gets, with a hook installed or not. A string nested in a request still
+  reaches a hook as data: on the q wire a sync hook receives the whole
+  request. So a hook must not eval or parse its argument (README,
+  "Restricted connections"). **Behaviour change** for a restricted peer
+  that relied on it without a hook, where the string ran restricted.
+  A WAL replay re-imposes each request's restriction, so it refuses what
+  was refused live, and an unrestricted request replays as before.
 
 ## [2.7.0]
 
