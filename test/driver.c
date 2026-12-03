@@ -2614,10 +2614,11 @@ static const char *first_error_response(uint8_t *buf, ssize_t len) {
 
 /* Attach a peer that writes `msg` and records what it is sent, evaluate
  * `embedder` while the connection is open as `h`, and return its i64 value.
- * `err` gets the text of the first error the peer was answered, or "". */
-static int64_t attached_report(ray_poll_t *poll, const uint8_t *msg,
-                               int64_t len, const char *embedder, char *err,
-                               size_t cap) {
+ * `err` gets the text of the first error the peer was answered, or "".
+ * `flags` go to q_conn_attach_opts. */
+static int64_t attached_report_opts(ray_poll_t *poll, const uint8_t *msg,
+                                    int64_t len, const char *embedder,
+                                    char *err, size_t cap, unsigned flags) {
   int sv[2], report[2];
   snprintf(err, cap, "%s", "cannot set up the peer");
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
@@ -2629,7 +2630,7 @@ static int64_t attached_report(ray_poll_t *poll, const uint8_t *msg,
   }
   pid_t peer = reporting_peer(sv, msg, len, report[1]);
   close(report[1]);
-  int64_t id = q_conn_attach(poll, sv[0]);
+  int64_t id = q_conn_attach_opts(poll, sv[0], flags);
   int64_t v = -1;
   if (id < 0) {
     close(sv[0]);
@@ -2655,6 +2656,12 @@ static int64_t attached_report(ray_poll_t *poll, const uint8_t *msg,
     snprintf(err, cap, "%s", e ? e : "");
   }
   return v;
+}
+
+static int64_t attached_report(ray_poll_t *poll, const uint8_t *msg,
+                               int64_t len, const char *embedder, char *err,
+                               size_t cap) {
+  return attached_report_opts(poll, msg, len, embedder, err, cap, 0);
 }
 
 /* Whether a selftest of what Q_HAVE_RESTRICT_FRAMES enables runs: 1 to run,
@@ -2872,6 +2879,309 @@ static int run_dispatch_source_selftest(void) {
   ray_runtime_set_poll(NULL);
   ray_runtime_destroy(rt);
   printf("dispatch source selftest: %s\n", failures ? "FAIL" : "ok");
+  return failures ? 1 : 0;
+}
+
+/* ---- a trusted outbound connection on a restricted poll ------------------ */
+
+static int64_t read_frame_pumping(ray_poll_t *poll, int fd, uint8_t *out,
+                                  int64_t cap, int64_t *declared);
+
+/* (`upd;v): what a q publisher pushes as neg[.z.w](`upd;v). The embedder's
+ * upd (set by subscribe) stores its argument with `set`, which the
+ * restricted evaluator refuses. */
+static ray_t *upd_call(int64_t v) { return call_of("upd", ray_i64(v)); }
+
+/* A fresh `got` and an upd that stores into it, as a subscriber has. */
+static void subscribe(void) {
+  eval_setup("(set got 0)%s", "");
+  eval_setup("(set upd (fn [x] (set got x)))%s", "");
+}
+
+/* A q server for one connection on the listening `lfd`: answers the login,
+ * writes `out` straight away, then copies what it receives to `report` until
+ * the client closes. */
+static pid_t pushing_peer(int lfd, const uint8_t *out, int64_t len,
+                          int report) {
+  pid_t pid = fork();
+  if (pid == 0) {
+    signal(SIGPIPE, SIG_IGN);
+    int fd = accept(lfd, NULL, NULL);
+    if (fd < 0)
+      _exit(1);
+    uint8_t buf[4096];
+    ssize_t n;
+    int logged_in = 0;
+    while (!logged_in && (n = recv(fd, buf, sizeof buf, 0)) > 0)
+      for (ssize_t i = 0; i < n; i++)
+        if (buf[i] == 0) {
+          logged_in = 1;
+          break;
+        }
+    const uint8_t cap = 3;
+    if (!logged_in || send(fd, &cap, 1, 0) != 1)
+      _exit(1);
+    for (int64_t sent = 0; sent < len;) {
+      n = send(fd, out + sent, (size_t)(len - sent), 0);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n <= 0)
+        _exit(1);
+      sent += n;
+    }
+    while ((n = recv(fd, buf, sizeof buf, 0)) > 0)
+      if (write(report, buf, (size_t)n) != n)
+        _exit(1);
+    _exit(0);
+  }
+  return pid;
+}
+
+/* Open a connection with (.q.connect "127.0.0.1" PORT `opts`) to a peer that
+ * writes `msg` once logged in, make one round-trip on it, close it and
+ * return the i64 value of `var`. `err` gets the text of the first error the
+ * peer was answered, or "". */
+static int64_t connect_report(const uint8_t *msg, int64_t len, const char *opts,
+                              const char *var, char *err, size_t cap) {
+  snprintf(err, cap, "%s", "cannot set up the peer");
+  int port = free_tcp_port();
+  int lfd = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in la = {0};
+  la.sin_family = AF_INET;
+  la.sin_port = htons((uint16_t)port);
+  la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int report[2];
+  if (lfd < 0 || bind(lfd, (struct sockaddr *)&la, sizeof la) < 0 ||
+      listen(lfd, 1) < 0 || pipe(report) < 0) {
+    if (lfd >= 0)
+      close(lfd);
+    return -1;
+  }
+  pid_t peer = pushing_peer(lfd, msg, len, report[1]);
+  close(lfd);
+  close(report[1]);
+  char src[256];
+  snprintf(src, sizeof src,
+           "(do (set h (.q.connect \"127.0.0.1\" %d %s)) (.q.send h \"::\") "
+           "(.q.close h) %s)",
+           port, opts, var);
+  alarm(10); /* a regression may wait forever: fail the run instead */
+  int64_t v = eval_i64(src);
+  alarm(0);
+  if (peer > 0)
+    waitpid(peer, NULL, 0);
+  uint8_t seen[1024];
+  ssize_t got = 0, n;
+  while (got < (ssize_t)sizeof seen &&
+         (n = read(report[0], seen + got, sizeof seen - (size_t)got)) > 0)
+    got += n;
+  close(report[0]);
+  const char *e = first_error_response(seen, got);
+  snprintf(err, cap, "%s", e ? e : "");
+  return v;
+}
+
+/* Log in to the listener on `port`, send `frame` (a sync request) and copy
+ * the error text of the reply into `err` ("" for a reply that is not an
+ * error). Returns 1 when no reply came. */
+static int inbound_reply(ray_poll_t *poll, int port, const uint8_t *frame,
+                         size_t n, char *err, size_t cap) {
+  err[0] = '\0';
+  int fd = tcp_connect_local(port);
+  if (fd < 0)
+    return 1;
+  const uint8_t login[] = {'u', 3, 0};
+  uint8_t reply = 0, resp[512];
+  int failed = send(fd, login, sizeof login, 0) != (ssize_t)sizeof login;
+  pump_poll(poll, 50);
+  if (!failed && (recv(fd, &reply, 1, MSG_DONTWAIT) != 1 || reply != 3))
+    failed = 1;
+  if (!failed && send(fd, frame, n, 0) != (ssize_t)n)
+    failed = 1;
+  int64_t declared = -1, got = 0;
+  if (!failed)
+    got =
+        read_frame_pumping(poll, fd, resp, (int64_t)sizeof resp - 1, &declared);
+  if (!failed && (declared < 10 || got < declared))
+    failed = 1;
+  if (!failed && resp[8] == 0x80) {
+    resp[got] = 0;
+    snprintf(err, cap, "%s", (const char *)resp + 9);
+  }
+  close(fd);
+  pump_poll(poll, 20);
+  return failed;
+}
+
+static int trusted_check(int ok, const char *what, const char *err) {
+  if (!ok)
+    fprintf(stderr, "trusted connect selftest: %s (%s)\n", what,
+            err && err[0] ? err : "no error");
+  return !ok;
+}
+
+/* Under a restricted poll (-U), a connection opened with .q.connect is
+ * evaluated restricted unless it is opened 'trusted (Q_CONN_TRUSTED), so a
+ * subscriber can take its publisher's pushes. The listener's connections
+ * stay restricted while a trusted one is open. No q needed: the peers are
+ * forked writers. */
+static int run_trusted_connect_selftest(void) {
+  int failures = 0;
+  signal(SIGPIPE, SIG_IGN);
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  if (rt == NULL)
+    return 1;
+  q_env_register();
+  ray_poll_t *poll = ray_poll_create();
+  if (poll == NULL)
+    return 1;
+  ray_poll_set_restricted(poll, true);
+  ray_runtime_set_poll(poll);
+  char err[256];
+  int64_t len = 0, v;
+  uint8_t *msg;
+
+  /* Unknown flags: refused before the fd is touched (still blocking). */
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+    return 1;
+  failures += trusted_check(q_conn_attach_opts(poll, sv[0], 2u) == -1,
+                            "an unknown attach flag was accepted", NULL);
+  int fl = fcntl(sv[0], F_GETFL);
+  failures += trusted_check(fl >= 0 && (fl & O_NONBLOCK) == 0,
+                            "a refused attach changed the fd", NULL);
+  close(sv[0]);
+  close(sv[1]);
+
+  /* Attached by default: the peer's (`upd;99) cannot set. */
+  subscribe();
+  msg = peer_frame(1, upd_call(99), &len);
+  if (msg == NULL)
+    return 1;
+  v = attached_report_opts(poll, msg, len, "(do (.q.send h \"::\") got)", err,
+                           sizeof err, 0);
+  free(msg);
+  failures +=
+      trusted_check(v == 0, "a default connection's upd could set", err);
+  failures += trusted_check(strstr(err, "access") != NULL,
+                            "a default connection's upd was not refused "
+                            "with access",
+                            err);
+
+  /* Attached trusted: the same push is evaluated. */
+  subscribe();
+  msg = peer_frame(1, upd_call(99), &len);
+  if (msg == NULL)
+    return 1;
+  v = attached_report_opts(poll, msg, len, "(do (.q.send h \"::\") got)", err,
+                           sizeof err, Q_CONN_TRUSTED);
+  free(msg);
+  failures += trusted_check(v == 99 && err[0] == '\0',
+                            "a trusted connection's upd could not set", err);
+
+  /* And so is the trusted peer's source text. */
+  subscribe();
+  msg = peer_frame(1, ray_str("(set got 7)", 11), &len);
+  if (msg == NULL)
+    return 1;
+  v = attached_report_opts(poll, msg, len, "(do (.q.send h \"::\") got)", err,
+                           sizeof err, Q_CONN_TRUSTED);
+  free(msg);
+  failures += trusted_check(v == 7 && err[0] == '\0',
+                            "a trusted connection refused source text", err);
+
+  /* The same through .q.connect: by default, then with 'trusted. */
+  subscribe();
+  msg = peer_frame(1, upd_call(99), &len);
+  if (msg == NULL)
+    return 1;
+  v = connect_report(msg, len, "", "got", err, sizeof err);
+  free(msg);
+  failures += trusted_check(v == 0 && strstr(err, "access") != NULL,
+                            ".q.connect without 'trusted let upd set", err);
+
+  subscribe();
+  msg = peer_frame(1, upd_call(99), &len);
+  if (msg == NULL)
+    return 1;
+  v = connect_report(msg, len, "'trusted", "got", err, sizeof err);
+  free(msg);
+  failures += trusted_check(v == 99 && err[0] == '\0',
+                            "(.q.connect host port 'trusted) refused a "
+                            "pushed upd",
+                            err);
+
+  subscribe();
+  msg = peer_frame(1, upd_call(99), &len);
+  if (msg == NULL)
+    return 1;
+  v = connect_report(msg, len, "\"\" \"\" 5000 'trusted", "got", err,
+                     sizeof err);
+  free(msg);
+  failures += trusted_check(v == 99 && err[0] == '\0',
+                            "(.q.connect host port user password timeout "
+                            "'trusted) refused a pushed upd",
+                            err);
+
+  /* A misspelled option is refused before anything connects; a symbol
+   * anywhere but last is still the wrong type for its slot. */
+  ray_t *r = ray_eval_str("(.q.connect \"127.0.0.1\" 1 'trust)");
+  const char *txt = r != NULL && RAY_IS_ERR(r) ? ray_error_msg() : NULL;
+  failures += trusted_check(txt != NULL && strstr(txt, "'trusted") != NULL,
+                            "a misspelled option was not refused", txt);
+  release_any(r);
+  r = ray_eval_str("(.q.connect \"127.0.0.1\" 1 'trusted \"\")");
+  txt = r != NULL && RAY_IS_ERR(r) ? ray_error_msg() : NULL;
+  failures +=
+      trusted_check(txt != NULL && strstr(txt, "user") != NULL,
+                    "an option before the last argument was taken", txt);
+  release_any(r);
+
+  /* Inbound connections stay restricted while a trusted one is open. */
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+    return 1;
+  pid_t quiet = fake_peer(sv, NULL, 0);
+  int64_t tid = q_conn_attach_opts(poll, sv[0], Q_CONN_TRUSTED);
+  failures +=
+      trusted_check(tid >= 0, "cannot attach a trusted connection", NULL);
+  if (tid < 0)
+    close(sv[0]);
+  int port = free_tcp_port();
+  if (q_serve_at(poll, "127.0.0.1", port) < 0) {
+    fprintf(stderr, "trusted connect selftest: cannot listen\n");
+    failures++;
+  } else {
+    uint8_t frame[128];
+    size_t n = str_frame(frame, "(set got 5)");
+    subscribe();
+    failures += trusted_check(
+        inbound_reply(poll, port, frame, n, err, sizeof err) == 0 &&
+            strstr(err, "access") != NULL,
+        "an inbound connection's source text was not refused", err);
+    int64_t mlen = 0;
+    ray_t *req = upd_call(6);
+    uint8_t *m = encode_value(req, &mlen);
+    ray_release(req);
+    if (m == NULL)
+      return 1;
+    m[1] = 1; /* sync */
+    failures += trusted_check(
+        inbound_reply(poll, port, m, (size_t)mlen, err, sizeof err) == 0 &&
+            strstr(err, "access") != NULL,
+        "an inbound connection's (`upd;6) was not refused with access", err);
+    free(m);
+    failures += trusted_check(eval_i64("got") == 0,
+                              "an inbound connection's request set got", NULL);
+  }
+  if (tid >= 0)
+    q_conn_close(poll, tid);
+  if (quiet > 0)
+    waitpid(quiet, NULL, 0);
+
+  ray_poll_destroy(poll);
+  ray_runtime_set_poll(NULL);
+  ray_runtime_destroy(rt);
+  printf("trusted connect selftest: %s\n", failures ? "FAIL" : "ok");
   return failures ? 1 : 0;
 }
 
@@ -3334,6 +3644,8 @@ int main(int argc, char **argv) {
     return run_hook_scope_selftest(strcmp(argv[2], "1") == 0);
   if (argc >= 2 && strcmp(argv[1], "--dispatch-source-selftest") == 0)
     return run_dispatch_source_selftest();
+  if (argc >= 2 && strcmp(argv[1], "--trusted-connect-selftest") == 0)
+    return run_trusted_connect_selftest();
   if (argc >= 2 && strcmp(argv[1], "--conn-introspection-selftest") == 0)
     return run_conn_introspection_selftest();
   if (argc >= 2 && strcmp(argv[1], "--hooks-teardown-selftest") == 0)

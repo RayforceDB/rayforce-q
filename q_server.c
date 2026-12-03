@@ -1615,7 +1615,11 @@ static int q_sock_recv_timeout_ms(int fd) {
 }
 
 int64_t q_conn_attach(ray_poll_t *poll, int fd) {
-  if (poll == NULL || fd < 0)
+  return q_conn_attach_opts(poll, fd, 0);
+}
+
+int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags) {
+  if (poll == NULL || fd < 0 || (flags & ~Q_CONN_TRUSTED) != 0)
     return -1;
   int timeout_ms = q_sock_recv_timeout_ms(fd);
   ray_sock_set_nonblocking((ray_sock_t)fd);
@@ -1628,7 +1632,9 @@ int64_t q_conn_attach(ray_poll_t *poll, int fd) {
   cd->magic = Q_CONN_MAGIC;
   cd->gen = q_conn_gen_next++;
   cd->outbound = 1;
-  cd->restricted = poll->restricted;
+  /* Restricted mode guards against peers that connect to us. A peer the
+   * embedder dialed and marked trusted is evaluated as its own code. */
+  cd->restricted = (flags & Q_CONN_TRUSTED) ? 0 : poll->restricted;
   cd->established = 1;
   cd->sync_timeout_ms = timeout_ms;
 

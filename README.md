@@ -13,7 +13,7 @@ The core operates **purely** on rayforce `ray_t` objects and the public `<rayfor
 The client is exposed as `.q.*` rayfall env functions, so any script or REPL session can query a Q server:
 
 ```clojure
-(set h (.q.connect "localhost" 5000 "" "" 0))    ;; host port [user password [timeout_ms]]
+(set h (.q.connect "localhost" 5000 "" "" 0))    ;; host port [user password [timeout_ms]] ['trusted]
 (.q.send h "([] a:1 2 3; b:`x`y`z)")             ;; -> a rayforce table
 (.q.close h)
 ```
@@ -32,7 +32,13 @@ Inside a handler, `(.q.handle)` is the connection the frame came in on (the valu
 (set upd (fn [packet] (record (cluster-of (.q.handle)) packet)))
 ```
 
-A host without a poll (a binding that embeds only the client) keeps the plain blocking `q.c` path and its raw-fd handle.
+Under `-U` a connection the script opens is restricted too, so a publisher's `upd` could not `set`. Open the connection to a publisher you chose with a trailing `'trusted`, and its pushes run as your own code (see [Restricted connections](#restricted-connections)):
+
+```clojure
+(set h (.q.connect "localhost" 5000 'trusted))             ;; or "" "" 5000 'trusted
+```
+
+A host without a poll (a binding that embeds only the client) keeps the plain blocking `q.c` path and its raw-fd handle. Nothing is pushed to it, so `'trusted` changes nothing there.
 
 Every `.q.connect` connection has TCP keepalive at the core's 60 s default, so a publisher that vanishes without closing (a dropped VPN or NAT flow) fails the connection instead of leaving a subscription waiting forever.
 
@@ -167,6 +173,12 @@ To *be* a Q server (the mirror of the client), bindings additionally compile [`q
 int64_t q_serve(ray_poll_t *poll, int port);                       /* all interfaces */
 int64_t q_serve_at(ray_poll_t *poll, const char *host, int port);  /* one IPv4 address; NULL/"" = q_serve */
 
+/* Put a q_connect fd on the poll, so the peer can push (what .q.connect does).
+ * flags: 0, or Q_CONN_TRUSTED to evaluate its frames unrestricted on a
+ * restricted poll (.q.connect's 'trusted). q_conn_attach = flags 0. */
+int64_t q_conn_attach(ray_poll_t *poll, int fd);
+int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags);
+
 /* Push, hooks (see the Rayfall verbs above). */
 ray_t  *q_conn_post(ray_poll_t *poll, int64_t id, ray_t *msg);  /* async frame; NULL or error */
 int     q_hook_set(int which, ray_t *fn);   /* Q_HOOK_SYNC / _ASYNC / _CLOSE / _OPEN; non-lambda clears */
@@ -191,6 +203,27 @@ the core's restricted evaluator:
   it runs the poll.
   [INTEGRATING.md](./docs/INTEGRATING.md#2-compile-qc-into-your-native-build)
   says which cores set it.
+
+**Connections the embedder opens.** Restricted mode protects the process from
+whoever connects to it. A connection opened with `.q.connect` (or attached
+with `q_conn_attach`) sits on the same poll, so under `-U` it is restricted
+as well, and has been since 2.7.0. A publisher's `` (`upd;packet) `` still
+reaches `upd`, but `upd` runs restricted, so its `set` fails with `access`,
+and the journal shows only `q: async message raised an error`. The peer you
+dial is your choice, so you can trust it explicitly:
+
+```clojure
+(set h (.q.connect "pub-host" 5010 'trusted))                ;; host port 'trusted
+(set h (.q.connect "pub-host" 5010 "user" "pw" 5000 'trusted)) ;; after the optional arguments
+```
+
+From C, `q_conn_attach_opts(poll, fd, Q_CONN_TRUSTED)`. Such a connection
+evaluates its frames unrestricted, source text included, as the embedder's own
+code would run. Trust a peer only as far as code you would load: it can do
+anything the process can. Nothing else changes. The listener's connections, and
+every connection opened without the option, keep the poll's setting.
+`.q.connect` is a restricted builtin, so a restricted peer cannot open a
+trusted connection. On an unrestricted poll the option changes nothing.
 
 A `.q.on` hook is the embedder's code and runs trusted, so it can validate and
 persist an allowed update. With `Q_HAVE_RESTRICT_FRAMES` it also runs

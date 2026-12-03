@@ -1,0 +1,41 @@
+;; Run with --poll --restricted against `driver --serve`, which stands in for
+;; a publisher: a request (.q.post (.q.handle) (list 'upd x)) pushes
+;; (`upd;x) back on the connection before the reply. Under -U a connection
+;; the script opens is restricted, unless it is opened 'trusted.
+
+(set got 0)
+(set upd (fn [x] (set got x)))
+
+;; By default the publisher's push cannot set: upd runs restricted.
+(set h (.q.connect qhost qport))
+(.q.send h "(do (.q.post (.q.handle) (list 'upd 42)) 1)") -- 1
+got -- 0
+(.q.close h)
+
+;; Opened 'trusted, the same push is evaluated as the script's own code.
+(set t (.q.connect qhost qport 'trusted))
+(.q.send t "(do (.q.post (.q.handle) (list 'upd 42)) 2)") -- 2
+got -- 42
+
+;; Its source text too.
+(set fromstr 0)
+(.q.send t "(do (.q.post (.q.handle) \"(set fromstr 7)\") 3)") -- 3
+fromstr -- 7
+(.q.close t)
+
+;; The option follows the optional arguments.
+(set t (.q.connect qhost qport "" "" 5000 'trusted))
+(.q.send t "(do (.q.post (.q.handle) (list 'upd 43)) 4)") -- 4
+got -- 43
+(.q.close t)
+
+;; A connection opened 'trusted leaves the next default one restricted.
+(set h (.q.connect qhost qport))
+(.q.send h "(do (.q.post (.q.handle) (list 'upd 44)) 5)") -- 5
+got -- 43
+(.q.close h)
+
+;; Only 'trusted is an option, and only as the last argument.
+(.q.connect qhost qport 'trust) !- domain
+(.q.connect qhost qport 'trusted "") !- type
+(.q.connect qhost qport "" "" 0 1) !- arity

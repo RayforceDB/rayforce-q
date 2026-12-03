@@ -1,0 +1,29 @@
+;; Run with --poll --restricted, as 04_restricted.rfl is. A q publisher's
+;; pushes reach a connection the script opened 'trusted unrestricted; one
+;; opened without it stays restricted.
+
+(set got 0)
+(set upd (fn [x] (set got x)))
+
+;; By default the publisher's (`upd;x) cannot set: upd runs restricted.
+(set h (.q.connect qhost qport))
+(.q.send h "neg[.z.w](`upd;42); 1") -- 1
+got -- 0
+(.q.close h)
+
+;; Opened 'trusted, the subscriber takes the push.
+(set t (.q.connect qhost qport 'trusted))
+(.q.send t "neg[.z.w](`upd;42); 2") -- 2
+got -- 42
+
+;; And the publisher's source text.
+(set fromstr 0)
+(.q.send t "neg[.z.w] \"(set fromstr 7)\"; 3") -- 3
+fromstr -- 7
+(.q.close t)
+
+;; After the optional arguments.
+(set t (.q.connect qhost qport "" "" 5000 'trusted))
+(.q.send t "neg[.z.w](`upd;43); 4") -- 4
+got -- 43
+(.q.close t)

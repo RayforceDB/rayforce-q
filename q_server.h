@@ -103,9 +103,26 @@ int64_t q_serve_at(ray_poll_t *poll, const char *host, int port);
  * poll put in restricted mode makes peer-pushed source text fail and applies
  * the core's restricted evaluator to pushed expression lists. A `.q.on` hook
  * is trusted embedder code and runs outside that evaluator, with the decoded
- * request passed as data.
+ * request passed as data. This is q_conn_attach_opts with no flags.
  */
 int64_t q_conn_attach(ray_poll_t *poll, int fd);
+
+/* Flags for q_conn_attach_opts.
+ *
+ *   Q_CONN_TRUSTED  evaluate what this peer pushes unrestricted, even on a
+ *                   poll put in restricted mode: its source text and its
+ *                   expression lists run as the embedder's own code would.
+ *                   For a peer the embedder chose to dial, such as the
+ *                   publisher a subscriber connects to. Restricted mode
+ *                   guards against whoever connects to us, which this flag
+ *                   does not change: the listener's connections and every
+ *                   other attached connection keep the poll's setting. On an
+ *                   unrestricted poll the flag changes nothing. */
+#define Q_CONN_TRUSTED 1u
+
+/* As q_conn_attach, with `flags` (0 or Q_CONN_TRUSTED). Unknown flag bits
+ * return -1 before the fd is touched, so the caller still owns it. */
+int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags);
 
 /* Sync round-trip on an attached connection: write a SYNC frame, then pump
  * this connection until its RESPONSE arrives — dispatching, not swallowing,
