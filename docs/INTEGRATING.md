@@ -90,6 +90,23 @@ Call it with the runtime's poll to start a listener on that event loop.
 int64_t q_serve(ray_poll_t *poll, int port);              /* be a Q server */
 ```
 
+It also lets the peer of a `q_connect` fd push to you: `q_conn_attach(poll,
+fd)` puts the fd on the poll, which then reads and dispatches its frames. A
+connection takes the poll's restricted setting (`ray_poll_set_restricted`,
+what `-U` sets), as an inbound one does. That setting protects you from
+whoever connects to you, but the peer you dial is your choice. For a
+publisher you trust, attach with `Q_CONN_TRUSTED`. Its frames are then
+evaluated unrestricted on a restricted poll, and every other connection keeps
+the poll's setting:
+
+```c
+int64_t id = q_conn_attach_opts(poll, fd, Q_CONN_TRUSTED);  /* -1: fd still yours */
+```
+
+`q_conn_attach(poll, fd)` is `q_conn_attach_opts(poll, fd, 0)`. Unknown flag
+bits return -1 before the fd is touched. In Rayfall this is `.q.connect`'s
+trailing `'trusted`; see the README, "Restricted connections".
+
 Your glue does two jobs:
 
 1. **Convert** your binding's native values to/from `ray_t` (host/port/creds in;

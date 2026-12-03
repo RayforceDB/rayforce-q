@@ -2,6 +2,51 @@
 
 All notable changes to `rayforce-q` are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres to [Semantic Versioning](https://semver.org/). Bindings pin a tag, so each release is a stable point they can build against.
 
+## [Unreleased]
+
+### Added
+
+- **`.q.connect ... 'trusted` opens a trusted outbound connection.** Under
+  `-U` (a poll set with `ray_poll_set_restricted`), a connection the script
+  opens with `.q.connect` is restricted like an inbound one, so a subscriber
+  could not take its publisher's pushes: `upd` ran restricted, its `set`
+  failed with `access`, and the journal showed only `q: async message raised
+  an error`. A trailing `'trusted` (`(.q.connect host port 'trusted)`, or
+  after the optional arguments, `(.q.connect host port user password
+  timeout_ms 'trusted)`) evaluates what that peer pushes unrestricted, source
+  text included, as the script's own code. The default is unchanged: without
+  the option the connection keeps the poll's setting, restricted under `-U`.
+  Inbound connections are unchanged, and stay restricted while a trusted one
+  is open. Any other trailing symbol is a `domain` error, raised before
+  anything connects. `.q.connect` is a restricted builtin, so a restricted
+  peer cannot open a trusted connection. For embedders, `q_conn_attach_opts(poll,
+  fd, flags)` takes `Q_CONN_TRUSTED`. `q_conn_attach(poll, fd)` is
+  `q_conn_attach_opts(poll, fd, 0)`, and unknown flag bits return -1 with the
+  fd untouched.
+
+### Notes
+
+- **2.7.0 restricted outbound connections under `-U`, and should have listed
+  it as a breaking change.** Its "`-U` restricts evaluation on q
+  connections" entry covers connections created by `q_conn_attach`, which
+  is what `.q.connect` uses. So under `-U` a publisher's push to a subscriber
+  is evaluated restricted: `` (`upd;packet) `` still reaches `upd`, but `upd`
+  cannot `set`, and the push fails with `access`. Only the journal line `q:
+  async message raised an error` shows it. Before 2.7.0 such a push ran
+  unrestricted. A subscriber that runs under `-U` migrates by opening its
+  publishers' connections trusted:
+
+  ```clojure
+  (set h (.q.connect "pub-host" 5010 "" "" 5000 'trusted))
+  (.q.send h ".net.sub[0]")
+  ```
+
+  An embedder calls `q_conn_attach_opts(poll, fd, Q_CONN_TRUSTED)` in place of
+  `q_conn_attach(poll, fd)`. Until now the only workaround was a
+  process-wide `.q.on 'async` hook. That hook replaces the default evaluation
+  of every async frame, inbound ones included, so the option is the narrower
+  fix.
+
 ## [2.7.1]
 
 Built and tested (`make test` with a real q, `make rayforce` and

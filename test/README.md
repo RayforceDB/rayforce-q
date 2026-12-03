@@ -22,7 +22,7 @@ driver [--host H --port P ...] file.rfl …  # be a CLIENT, running .rfl files
 
 ## What `run.sh` runs
 
-1. **Server leg** (always): start `driver --serve` and run [`rfl/server/*.rfl`](rfl/server) against it — Rayfall payloads the server evaluates with `ray_eval_str`
+1. **Server leg** (always): start `driver --serve` and run [`rfl/server/*.rfl`](rfl/server) against it — Rayfall payloads the server evaluates with `ray_eval_str`. Then, as a restricted (`-U`) subscriber (`--poll --restricted`), [`rfl/trusted/*.rfl`](rfl/trusted): the same server pushes back with `.q.post`, and only a connection opened `'trusted` takes its pushes
 2. **real-q interop** (if `q` present): drive that same server from Q (`hopen`), proving we speak Q's wire format
 3. **Client leg** (if `q` present): start throwaway `q` servers (one open, one authenticated) and run [`rfl/client/*.rfl`](rfl/client) — q-language payloads — against them
 
