@@ -104,11 +104,37 @@ static ray_t *q_copy_str_arg(ray_t *a, const char *name, char *buf,
   return NULL;
 }
 
-/* (.q.connect host port [user password [timeout_ms]]) -> fd */
+/* The options a trailing symbol of .q.connect may name: 'trusted, the
+ * attach flag Q_CONN_TRUSTED. Returns NULL with *flags set, or an error. */
+static ray_t *q_connect_option(ray_t *a, unsigned *flags) {
+  ray_t *name = ray_sym_str(a->i64); /* borrowed */
+  const char *s = name ? ray_str_ptr(name) : NULL;
+  size_t len = name ? ray_str_len(name) : 0;
+  if (s != NULL && len == 7 && memcmp(s, "trusted", 7) == 0) {
+    *flags |= Q_CONN_TRUSTED;
+    return NULL;
+  }
+  return ray_error("domain", ".q.connect: the option must be 'trusted");
+}
+
+/* (.q.connect host port [user password [timeout_ms]] ['trusted]) -> handle
+ *
+ * A trailing 'trusted evaluates what the peer pushes unrestricted, even under
+ * -U (q_conn_attach_opts, Q_CONN_TRUSTED). Without a poll there is nothing
+ * pushed to evaluate, so it changes nothing. */
 static ray_t *qb_connect(ray_t **args, int64_t n) {
+  unsigned flags = 0;
+  if (n >= 3 && n <= 6 && args[n - 1] != NULL &&
+      args[n - 1]->type == -RAY_SYM) {
+    ray_t *opt_err = q_connect_option(args[n - 1], &flags);
+    if (opt_err)
+      return opt_err;
+    n--;
+  }
   if (n < 2 || n > 5)
-    return ray_error("arity",
-                     ".q.connect: host port [user password [timeout_ms]]");
+    return ray_error(
+        "arity",
+        ".q.connect: host port [user password [timeout_ms]] ['trusted]");
   if (args[0] == NULL || args[0]->type != -RAY_STR)
     return ray_error("type", ".q.connect: host must be a string");
   int ok;
@@ -166,7 +192,7 @@ static ray_t *qb_connect(ray_t **args, int64_t n) {
   if (poll == NULL)
     return ray_i64(fd);
 
-  int64_t id = q_conn_attach(poll, fd);
+  int64_t id = q_conn_attach_opts(poll, fd, flags);
   if (id < 0) {
     q_close(fd);
     return ray_error("connect", ".q.connect: cannot attach to the event loop");
