@@ -131,6 +131,9 @@ echo "running hook scope selftest..."
 echo "running dispatch source selftest..."
 "$DRIVER" --dispatch-source-selftest
 
+echo "running trusted connect selftest..."
+"$DRIVER" --trusted-connect-selftest
+
 echo "running connection introspection selftest..."
 "$DRIVER" --conn-introspection-selftest
 
@@ -191,6 +194,14 @@ echo "server up on $HOST:$SERVERPORT; running server round-trip tests..."
 SERVER_RFL=()
 while IFS= read -r f; do SERVER_RFL+=("$f"); done < <(rfl_files "$RFL_DIR/server")
 "$DRIVER" --host "$HOST" --port "$SERVERPORT" "${SERVER_RFL[@]}"
+
+# A connection the script opens under -U (--restricted) is restricted unless
+# it is opened 'trusted. The --serve driver is the publisher: it pushes with
+# (.q.post (.q.handle) ...), so this needs no q.
+echo "running trusted outbound connection tests..."
+TRUSTED_RFL=()
+while IFS= read -r f; do TRUSTED_RFL+=("$f"); done < <(rfl_files "$RFL_DIR/trusted")
+"$DRIVER" --poll --restricted --host "$HOST" --port "$SERVERPORT" "${TRUSTED_RFL[@]}"
 
 echo "checking client keepalive socket options..."
 "$DRIVER" --keepalive-selftest "$HOST" "$SERVERPORT"
@@ -965,4 +976,4 @@ echo "running restricted attached-connection tests..."
 "$DRIVER" --poll --restricted \
   --host "$HOST" --port "$PORT" \
   --authport "$AUTHPORT" --user "$Q_USER" --pass "$Q_PASS" \
-  "$RFL_DIR"/push/04_restricted.rfl
+  "$RFL_DIR"/push/04_restricted.rfl "$RFL_DIR"/push/05_trusted.rfl
