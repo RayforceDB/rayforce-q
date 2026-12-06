@@ -1,2 +1,9 @@
 # Every change needs a review from a code owner.
 * @protocolstardust
+
+# The release path: what CI runs and what builds the released binary. Listed
+# apart from `*` so these can get their own owners without touching the rule
+# above.
+/.github/   @protocolstardust
+/scripts/   @protocolstardust
+/Makefile   @protocolstardust
