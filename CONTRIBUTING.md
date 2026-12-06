@@ -1,7 +1,7 @@
 # Contributing to rayforce-q
 
 Thank you for helping. This page says how to build and test rayforce-q and what a pull
-request needs before it merges. Questions are welcome on the
+request needs before it merges, and how a release is made. Questions are welcome on the
 [RayforceDB Zulip](https://rayforcedb.zulipchat.com); a vulnerability goes through
 [SECURITY.md](SECURITY.md), not a public issue.
 
@@ -19,6 +19,11 @@ RAYFORCE_LOCAL_PATH=/path/to/rayforce make test   # against your own checkout of
 `RAYFORCE_REF` picks the core's branch, tag or commit; the comment at the top of the
 Makefile lists the variables. To run the checks on every commit, enable the hook once:
 `git config core.hooksPath .githooks`.
+
+## Branches
+
+Pull requests go to `dev`, the default branch. `master` holds releases only: the one
+pull request it takes is `dev` → `master`, and merging it makes a release.
 
 ## Before you open a pull request
 
@@ -48,8 +53,27 @@ CI runs the suite on every pull request, and a pull request merges only when it 
 ## Review and merge
 
 Every pull request needs an approval from a [code owner](.github/CODEOWNERS) and green CI.
-Pull requests are squash-merged, so the pull request's title becomes the commit: write it
-as you would a commit message.
+Pull requests are squash-merged, so the pull request's title becomes the commit on
+`dev`: write it as you would a commit message. Nobody pushes to `dev` or `master` directly.
+
+## Releases
+
+Maintainers release, with two pull requests:
+
+```sh
+make release VERSION=X.Y.Z   # opens "release: X.Y.Z" into dev
+make ship                    # after it is merged: opens the dev -> master pull request "X.Y.Z"
+```
+
+`make release` writes the version to the `VERSION` file and turns the changelog's
+`## [Unreleased]` heading into `## [X.Y.Z] - <date>`. The `dev` → `master` pull request is
+checked for its title, the version and the changelog section, the binary is built on it,
+and it is merged with a **merge commit**, never a squash: the merge commit's second parent
+is `dev`'s head, so the next release shows only what is new.
+
+The merge starts `.github/workflows/release.yml`, which builds the q-enabled binary,
+creates the tag and the GitHub release from the changelog section, and announces it.
+Nobody pushes a tag, and a tag is never moved.
 
 ## Conduct
 
