@@ -1,0 +1,20 @@
+name: Feature request
+description: Something the client, the server or the `.q.*` verbs lack, or a change to what they do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you are trying to do
+      description: The task, and what stands in the way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: The verb or C API you would like to call, as a sketch if you have one.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do instead for now

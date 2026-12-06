@@ -1,0 +1,39 @@
+name: Bug report
+description: Something in rayforce-q behaves wrongly, crashes or fails to build.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: The smallest Rayfall script, C program or sequence of frames that shows it, and the full error.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: rayforce-q and core versions
+      description: The rayforce-q version (or commit) and the core it was built against, as `(.sys.build)` reports it.
+      placeholder: "rayforce-q 2.7.1, core 3.5.0"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: The OS, CPU and compiler.
+      placeholder: "Ubuntu 24.04 x86_64, clang 18.1.3"
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: "What may matter: the peer on the other end of the wire and its version, restricted mode (-U), authentication."
