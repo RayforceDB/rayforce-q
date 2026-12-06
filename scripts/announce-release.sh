@@ -1,46 +1,41 @@
 #!/usr/bin/env bash
-# Announce a release on Zulip, using the same releases bot as the Python lib.
+# Announce a release on Zulip, using the same releases bot as the other bindings.
 #
-#   ./scripts/announce-release.sh VERSION BOT_API_KEY [DEBUG]
+#   ZULIP_BOT_API_KEY=... ./scripts/announce-release.sh VERSION [DEBUG]
 #
 # The message body is the matching docs/CHANGELOG.md section. Destination is
 # overridable via ZULIP_STREAM / ZULIP_TOPIC (default: Announcements / Rayforce-Q).
+# Pass DEBUG=1 to print the message instead of sending it.
 set -euo pipefail
 
-VERSION="${1:?usage: announce-release.sh VERSION BOT_API_KEY [DEBUG]}"
-BOT_API_KEY="${2:-}"
-DEBUG="${3:-}"
-
-if [ -z "$BOT_API_KEY" ]; then
-  echo "Error: BOT_API_KEY is required" >&2
-  exit 1
-fi
+VERSION="${1:?usage: announce-release.sh VERSION [DEBUG]}"
+DEBUG="${2:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NOTES="$("${SCRIPT_DIR}/changelog-section.sh" "$VERSION" 2>/dev/null || true)"
+NOTES="$("${SCRIPT_DIR}/changelog-section.sh" "$VERSION")"
 
 STREAM="${ZULIP_STREAM:-Announcements}"
 TOPIC="${ZULIP_TOPIC:-Rayforce-Q}"
 
-CONTENT="**New Rayforce-Q version v${VERSION} is released!**"
-if [ -n "$NOTES" ]; then
-  CONTENT="${CONTENT}
+CONTENT="**New Rayforce-Q version v${VERSION} is released!**
 
 ${NOTES}"
-fi
 
 if [ "$DEBUG" = 1 ]; then
   echo "stream=${STREAM} topic=${TOPIC}"
   echo "${CONTENT}"
   exit 0
 fi
+[ -n "${ZULIP_BOT_API_KEY:-}" ] || { echo "Error: ZULIP_BOT_API_KEY is not set" >&2; exit 1; }
 
-curl -sS -X POST https://rayforcedb.zulipchat.com/api/v1/messages \
-  -u "releases-bot@rayforcedb.zulipchat.com:${BOT_API_KEY}" \
+# The key goes to curl on stdin (-K -), so it is in no process's arguments.
+# --fail-with-body prints Zulip's reason when it rejects the message.
+curl --fail-with-body -sS -X POST https://rayforcedb.zulipchat.com/api/v1/messages \
+  -K - <<<"user = \"releases-bot@rayforcedb.zulipchat.com:${ZULIP_BOT_API_KEY}\"" \
   -d type=stream \
   --data-urlencode "to=${STREAM}" \
   --data-urlencode "topic=${TOPIC}" \
   --data-urlencode "content=${CONTENT}"
 
 echo ""
-echo "✅ Announcement sent to Zulip (${STREAM} > ${TOPIC})"
+echo "Announcement sent to Zulip (${STREAM} > ${TOPIC})"

@@ -6,6 +6,8 @@
 #   make check-binary  # run the checks on ./rayforce (after `make rayforce`)
 #   make lint       # clang-format the sources
 #   make check-core-ref   # RAYFORCE_REF takes a branch, a tag and a commit hash
+#   make release VERSION=X.Y.Z   # open the pull request into dev that sets the version
+#   make ship       # open the dev -> master pull request; its merge releases
 #
 #   RAYFORCE_LOCAL_PATH=/path/to/core make test   # use a local core checkout
 #
@@ -126,4 +128,19 @@ lint:
 clean:
 	@rm -rf test/tmp test/driver rayforce *.o
 
-.PHONY: pull_core core_lib driver test recheck rayforce check-binary lint hooks clean
+# Step 1 of a release: open the pull request into dev that sets VERSION=X.Y.Z.
+release:
+	@./scripts/release-pr.sh "$(VERSION)"
+
+# Step 2, once dev carries the version: open the dev -> master pull request.
+# Its merge builds the binary, tags the commit and creates the GitHub release.
+ship:
+	@git fetch --quiet origin dev
+	@v="$$(git show origin/dev:VERSION)"; \
+	if git ls-remote --exit-code --tags origin "refs/tags/$$v" > /dev/null; then \
+	  echo "dev is at $$v, which is released; run 'make release VERSION=...' and merge its pull request first" >&2; exit 1; \
+	fi; \
+	gh pr create --base master --head dev --title "$$v" \
+	  --body "Releases $$v: the merge builds the q-enabled binary, tags the commit and creates the GitHub release from the changelog section. Merge with a merge commit, not a squash."
+
+.PHONY: pull_core core_lib driver test recheck rayforce check-binary lint hooks clean release ship

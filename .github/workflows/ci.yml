@@ -1,10 +1,12 @@
 name: tests
 
 on:
+  # dev takes the pull requests. master only takes releases, and release.yml
+  # builds and checks those.
   push:
-    branches: [master]
+    branches: [dev]
   pull_request:
-    branches: [master]
+    branches: [dev]
   workflow_dispatch:
 
 jobs:
