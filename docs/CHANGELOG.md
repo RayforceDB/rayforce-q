@@ -40,7 +40,11 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   core without the scope API (older than v3.5.0) builds and behaves as
   before. Not yet covered: the request kind and a hung-up client
   (`ray_ipc_request_kind` / `ray_ipc_request_peer_gone`) are still
-  native-only, and a `.q.send` waiting on its peer does not stop on a cancel.
+  native-only. A `.q.send` waiting on its peer does not stop on a cancel,
+  and unlike native IPC it does not forward a Ctrl-C to that peer. Ctrl-C
+  also cannot interrupt a q request dispatched while the send waits: the
+  cancel stays pending until the send returns. `ray_cancel_request()` still
+  stops such a request.
 
 ### Notes
 
