@@ -148,7 +148,7 @@ static uint64_t q_conn_gen_next = 1;
  * on the connection and the rx machine deposits the RESPONSE frame here. */
 typedef struct {
   uint32_t magic;
-  uint64_t gen; /* never reused: tells this connection from the one that takes its slot */
+  uint64_t gen; /* not reused before counter wrap: tells this connection from the one that takes its slot */
   q_header_t hdr;
   uint8_t cap;
   uint8_t hs[Q_MAX_HANDSHAKE]; /* login and capability, before the NUL */

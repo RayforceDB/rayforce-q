@@ -10,8 +10,9 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   its slot.** When a q connection closes, the poll gives its selector id to
   the next connection, so a binding that kept the id could send, post or close
   an unrelated one. `q_conn_gen` returns the generation every q connection
-  (inbound or attached) already takes when it is created, never reused and
-  never 0, or 0 when `id` is not an open q connection. A binding reads it
+  (inbound or attached) already takes when it is created, or 0 for a closed
+  or invalid handle. Generations are unique and nonzero until the 64-bit
+  counter wraps. A binding rejects zero and saves the generation
   after `q_conn_attach` and compares it before each `q_conn_send`,
   `q_conn_post` or `q_conn_close`; see docs/INTEGRATING.md. Additive: no
   existing signature, error or behaviour changes.
