@@ -1339,9 +1339,24 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
     (void)journaled;
 #endif
     evaluated = req != NULL && !RAY_IS_ERR(req);
+#if Q_HAVE_REQUEST_CANCEL
+    /* The core's request-cancel scope, as native dispatch opens it: a
+     * ray_cancel_request() raised while this request evaluates stops it
+     * (`cancel`), ends with it, and leaves an outer request's cancel as it
+     * was. A cancel pending before begin is set aside and is back after
+     * end. begin also clears a process cancel while no sync send waits, as
+     * native dispatch does. Errors are values, so end always runs. */
+    ray_cancel_save_t cancel_save;
+    if (evaluated)
+      ray_cancel_request_begin(&cancel_save);
+#endif
     result = req ? eval_request(req, hdr.msgtype)
                  : ray_error("q server: malformed request", "%s",
                              err[0] ? err : "q server: decode failed");
+#if Q_HAVE_REQUEST_CANCEL
+    if (evaluated)
+      ray_cancel_request_end(&cancel_save);
+#endif
 #ifdef RAY_IPC_HAS_SET_AUTO_JOURNAL_EVAL
     ray_ipc_set_auto_journal_eval(prev_scope);
 #endif
@@ -1659,7 +1674,7 @@ int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags) {
   return id;
 }
 
-ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
+static ray_t *q_conn_send_once(ray_poll_t *poll, int64_t id, ray_t *msg) {
   ray_selector_t *sel = poll ? ray_poll_get(poll, id) : NULL;
   if (sel == NULL || sel->close_fn != q_on_close || sel->data == NULL ||
       ((q_conn_t *)sel->data)->magic != Q_CONN_MAGIC ||
@@ -1737,6 +1752,23 @@ ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
       return ray_error("io", "q: recv failed");
     }
   }
+}
+
+ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
+#if Q_HAVE_REQUEST_CANCEL
+  /* A sync send waits for its reply as native sync_send does (ipc.c): while
+   * it waits, a process cancel (Ctrl-C) is its to forward. The pump below
+   * dispatches inbound requests meanwhile, and their request-cancel scope
+   * clears a process cancel only while no sync send waits, so the waiter
+   * count is what keeps that cancel from being erased. Counted around the
+   * whole send, so every return path is covered. */
+  ray_cancel_waiter(1);
+  ray_t *reply = q_conn_send_once(poll, id, msg);
+  ray_cancel_waiter(-1);
+  return reply;
+#else
+  return q_conn_send_once(poll, id, msg);
+#endif
 }
 
 ray_t *q_conn_post(ray_poll_t *poll, int64_t id, ray_t *msg) {

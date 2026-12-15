@@ -65,6 +65,23 @@
 #endif
 #endif
 
+/* Q_HAVE_REQUEST_CANCEL: 1 when the core has ray_cancel_request_begin/_end
+ * (core 8607b297, first released in v3.5.0). With it every inbound q request
+ * (sync, async, and a frame pushed on a q_conn_attach connection) evaluates
+ * inside the core's request-cancel scope, as a native request does, so a
+ * ray_cancel_request() raised meanwhile stops it with a `cancel` error. No
+ * macro marks the API. RAY_IPC_ERR_NO_POLL (core #1944, d027a930) landed
+ * after it, so it stands in; a core without it gets 0 and q requests run
+ * outside the scope, as before. Define it yourself before including
+ * q_server.h to override; 1 needs 8607b297. */
+#ifndef Q_HAVE_REQUEST_CANCEL
+#ifdef RAY_IPC_ERR_NO_POLL
+#define Q_HAVE_REQUEST_CANCEL 1
+#else
+#define Q_HAVE_REQUEST_CANCEL 0
+#endif
+#endif
+
 /* Register a Q-protocol listener on `poll`, bound to TCP `port`. Returns the
  * poll selector id (>= 0) on success, or -1 on failure. If the poll was put in
  * restricted mode with ray_poll_set_restricted(), each accepted connection

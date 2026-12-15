@@ -45,6 +45,34 @@ against. Its requirements:
   request evaluated while the embedder is inside a frame can then bind into
   it, and one that reaches a hook through `.q.dispatch_sync` can shadow a
   function the hook calls, which then runs unrestricted.
+- Evaluating q requests inside the core's request-cancel scope needs
+  `ray_cancel_request_begin` / `_end` (core 8607b297, v3.5.0). No macro marks
+  them, so `q_server.h` sets `Q_HAVE_REQUEST_CANCEL` from
+  `RAY_IPC_ERR_NO_POLL` (core #1944, d027a930), which came after them. A dev
+  core between the two has the pair and still gets 0: define
+  `Q_HAVE_REQUEST_CANCEL=1` yourself there. With 1, every inbound q request
+  (sync, async, a frame pushed on an attached connection, and one that goes
+  through a `.q.on` hook) evaluates between begin and end, as a native request
+  does: a `ray_cancel_request()` raised meanwhile stops it with a `cancel`
+  error (a sync client gets it as a q error), its cancel ends with it, and a q
+  request nested in another request leaves that request's cancel as it was. A
+  cancel pending before the request does not stop it, and is still pending
+  after it. As for a native request, begin also clears a pending process
+  cancel (`ray_request_interrupt`, Ctrl-C) unless a sync send is waiting. A
+  `q_conn_send` counts as one while it waits, as native `sync_send` does, so a
+  request the wait dispatches does not clear that cancel.
+  Unlike native `sync_send`, `q_conn_send` does not forward that cancel to
+  its peer, and its wait does not stop on it. So while a `q_conn_send` (or
+  `.q.send` with an event loop) waits, Ctrl-C cannot interrupt a q
+  request the wait dispatches either: the core's checkpoints ignore a
+  process cancel on the request thread while a sync send waits. The cancel
+  stays pending until the send returns, and the core then handles it like
+  any other pending process cancel. A `ray_cancel_request()` still stops
+  such a nested request.
+  The journal write and the refusal of source text on a restricted
+  connection stay outside the scope. With 0, q requests run outside it, as
+  before. `make test` fails the request-cancel selftest when the core's
+  `ops/ops.h` declares `ray_cancel_request_begin` and the guard is 0.
 - q timespan support needs a core whose `rayforce.h` declares `RAY_TIMESPAN`
   (v3.0.1 is the first release; v2.11.x lacks it). `q.h` detects it with
   `#ifdef RAY_TIMESPAN` and sets `Q_HAVE_TIMESPAN` to 1 or 0 (define it yourself

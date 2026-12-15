@@ -24,6 +24,28 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   `q_conn_attach_opts(poll, fd, 0)`, and unknown flag bits return -1 with the
   fd untouched.
 
+### Changed
+
+- **q requests evaluate inside the core's request-cancel scope (#81, in
+  part).** Each inbound q request, sync or async, pushed on an attached
+  connection or dispatched through a `.q.on` hook, now runs between
+  `ray_cancel_request_begin` and `_end`, as native IPC does. An embedder's
+  `ray_cancel_request()` now stops a q request with a `cancel` error instead
+  of being ignored and left pending for later requests, and a q request
+  nested in a native one no longer cancels, or drops the cancel of, that
+  request. As on native, a process cancel pending when a q request starts is
+  cleared unless a sync send waits, and a `.q.send` waiting on its peer counts
+  as one, so a request it dispatches leaves that cancel for the sender.
+  Guarded by the new `Q_HAVE_REQUEST_CANCEL` (see `docs/INTEGRATING.md`): a
+  core without the scope API (older than v3.5.0) builds and behaves as
+  before. Not yet covered: the request kind and a hung-up client
+  (`ray_ipc_request_kind` / `ray_ipc_request_peer_gone`) are still
+  native-only. A `.q.send` waiting on its peer does not stop on a cancel,
+  and unlike native IPC it does not forward a Ctrl-C to that peer. Ctrl-C
+  also cannot interrupt a q request dispatched while the send waits: the
+  cancel stays pending until the send returns. `ray_cancel_request()` still
+  stops such a request.
+
 ### Notes
 
 - **2.7.0 restricted outbound connections under `-U`, and should have listed

@@ -27,6 +27,8 @@
 #include "core/poll.h"    /* ray_poll_create / run / destroy        */
 #include "core/runtime.h" /* ray_runtime_set_poll                   */
 #include "lang/eval.h"    /* ray_eval_set_restricted                */
+#include "lang/env.h"     /* ray_env_bind, ray_fn_vary              */
+#include "ops/ops.h"      /* ray_cancel_request_begin / _end        */
 #include "q.h"            /* q_decode / q_connect / q_exchange      */
 #include "q_server.h"     /* q_serve                                */
 
@@ -2882,6 +2884,433 @@ static int run_dispatch_source_selftest(void) {
   return failures ? 1 : 0;
 }
 
+/* ---- the core's request-cancel scope around a q request ------------------ */
+
+#if Q_HAVE_REQUEST_CANCEL
+/* (.qtest.cancel_self): what a request limit or an embedder's cancel does
+ * while a q request evaluates, raised from inside it so no timing is
+ * involved. */
+static ray_t *qtest_cancel_self(ray_t **args, int64_t n) {
+  (void)args;
+  (void)n;
+  ray_cancel_request();
+  return ray_i64(0);
+}
+
+/* Whether a request cancel is pending, owner or not: begin reports the bit
+ * it clears, and end puts it back. */
+static bool cancel_bit_pending(void) {
+  ray_cancel_save_t s;
+  ray_cancel_request_begin(&s);
+  bool pending = s.cancelled;
+  ray_cancel_request_end(&s);
+  return pending;
+}
+
+static int exchange_with_peer(ray_poll_t *poll, uint8_t *msg, int64_t len,
+                              int outer, bool *outer_cancelled, char *err,
+                              size_t cap);
+
+/* A peer that sends `req` as a frame of `msgtype` (the identity RESPONSE
+ * behind it), dispatched from a C round-trip on the attached connection.
+ * outer: 0 runs the round-trip outside any request; 1 inside an outer
+ * request scope; 2 inside one already cancelled, and *outer_cancelled says
+ * whether that outer request was cancelled when the round-trip returned.
+ * `err` gets the first error the peer was answered, or "". Returns 1 when
+ * the round-trip itself failed. Takes over the reference to `req`. */
+static int cancel_exchange(ray_poll_t *poll, uint8_t msgtype, ray_t *req,
+                           int outer, bool *outer_cancelled, char *err,
+                           size_t cap) {
+  snprintf(err, cap, "%s", "cannot set up the peer");
+  int64_t len = 0;
+  uint8_t *msg = peer_frame(msgtype, req, &len);
+  if (msg == NULL)
+    return 1;
+  return exchange_with_peer(poll, msg, len, outer, outer_cancelled, err, cap);
+}
+
+/* The exchange cancel_exchange runs, for a peer whose bytes are `msg` (`len`
+ * of them, freed here). */
+static int exchange_with_peer(ray_poll_t *poll, uint8_t *msg, int64_t len,
+                              int outer, bool *outer_cancelled, char *err,
+                              size_t cap) {
+  int sv[2], report[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+    free(msg);
+    return 1;
+  }
+  if (pipe(report) < 0) {
+    close(sv[0]);
+    close(sv[1]);
+    free(msg);
+    return 1;
+  }
+  pid_t peer = reporting_peer(sv, msg, len, report[1]);
+  free(msg);
+  close(report[1]);
+  int64_t id = q_conn_attach(poll, sv[0]);
+  int failed = 1;
+  if (id < 0) {
+    close(sv[0]);
+  } else {
+    ray_cancel_save_t save;
+    if (outer)
+      ray_cancel_request_begin(&save);
+    if (outer == 2)
+      ray_cancel_request();
+    ray_t *ask = ray_str("::", 2);
+    alarm(10); /* a regression may wait forever: fail the run instead */
+    ray_t *r = q_conn_send(poll, id, ask);
+    alarm(0);
+    ray_release(ask);
+    if (outer) {
+      *outer_cancelled = ray_request_cancelled();
+      ray_cancel_request_end(&save);
+    }
+    failed = r == NULL || RAY_IS_ERR(r);
+    release_any(r);
+    q_conn_close(poll, id);
+  }
+  if (peer > 0)
+    waitpid(peer, NULL, 0);
+  uint8_t seen[1024];
+  ssize_t got = 0, n;
+  while (got < (ssize_t)sizeof seen &&
+         (n = read(report[0], seen + got, sizeof seen - (size_t)got)) > 0)
+    got += n;
+  close(report[0]);
+  if (id >= 0) {
+    const char *e = first_error_response(seen, got);
+    snprintf(err, cap, "%s", e ? e : "");
+  }
+  return failed;
+}
+
+/* A peer that sends `req` as a SYNC request and then answers the sync send
+ * the connection is waiting on. The request arrives while that send waits,
+ * so the pump dispatches it from inside the wait. `err` is as for
+ * cancel_exchange. */
+static int request_during_send(ray_poll_t *poll, ray_t *req, char *err,
+                               size_t cap) {
+  snprintf(err, cap, "%s", "cannot set up the peer");
+  int64_t len_req = 0, len_reply = 0;
+  uint8_t *first = peer_frame(1, req, &len_req);
+  uint8_t *reply = peer_frame(2, ray_i64(0), &len_reply);
+  uint8_t *both = NULL;
+  if (first && reply) {
+    both = malloc((size_t)(len_req + len_reply));
+    if (both) {
+      memcpy(both, first, (size_t)len_req);
+      memcpy(both + len_req, reply, (size_t)len_reply);
+    }
+  }
+  free(first);
+  free(reply);
+  if (both == NULL)
+    return 1;
+  bool unused = false;
+  return exchange_with_peer(poll, both, len_req + len_reply, 0, &unused, err,
+                            cap);
+}
+
+/* A peer that sends `req` as a SYNC request while no sync send of ours
+ * waits: the poll itself dispatches it. The peer's bytes are already queued,
+ * so a few poll rounds read and answer them. `err` is as for cancel_exchange. */
+static int request_without_send(ray_poll_t *poll, ray_t *req, char *err,
+                                size_t cap) {
+  snprintf(err, cap, "%s", "cannot set up the peer");
+  int64_t len = 0;
+  uint8_t *msg = peer_frame(1, req, &len);
+  if (msg == NULL)
+    return 1;
+  int sv[2], report[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+    free(msg);
+    return 1;
+  }
+  if (pipe(report) < 0) {
+    close(sv[0]);
+    close(sv[1]);
+    free(msg);
+    return 1;
+  }
+  pid_t peer = reporting_peer(sv, msg, len, report[1]);
+  free(msg);
+  close(report[1]);
+  int64_t id = q_conn_attach(poll, sv[0]);
+  if (id < 0) {
+    close(sv[0]);
+  } else {
+    for (int round = 0; round < 20; round++)
+      ray_poll_run_for(poll, 10);
+    q_conn_close(poll, id);
+  }
+  if (peer > 0)
+    waitpid(peer, NULL, 0);
+  uint8_t seen[1024];
+  ssize_t got = 0, n;
+  while (got < (ssize_t)sizeof seen &&
+         (n = read(report[0], seen + got, sizeof seen - (size_t)got)) > 0)
+    got += n;
+  close(report[0]);
+  const char *e = id >= 0 ? first_error_response(seen, got) : NULL;
+  snprintf(err, cap, "%s", e ? e : "");
+  return id < 0 ? 1 : 0;
+}
+
+/* Nothing of a request's cancel is left once it returned. */
+static int cancel_state_clear(const char *what) {
+  if (!ray_request_cancelled() && !ray_interrupted() && !cancel_bit_pending())
+    return 0;
+  fprintf(stderr, "request cancel selftest: %s left a cancel pending\n", what);
+  return 1;
+}
+
+/* A sync request that `src` cancels mid-way is answered `cancel` and stops
+ * there: `reached` stays 0. The sleep checks for a cancel before it sleeps,
+ * so this run never waits; a request outside the scope sleeps, sets
+ * `reached` and is answered without an error. */
+static int cancelled_sync(ray_poll_t *poll, ray_t *req, const char *what) {
+  int failures = 0;
+  char err[256];
+  bool unused = false;
+  eval_setup("(set reached 0)%s", "");
+  failures += cancel_exchange(poll, 1, req, 0, &unused, err, sizeof err);
+  if (strstr(err, "cancel") == NULL && strstr(err, "interrupted") == NULL) {
+    fprintf(stderr, "request cancel selftest: %s was not answered cancel "
+                    "(%s)\n", what, err[0] ? err : "no error");
+    failures++;
+  }
+  if (eval_i64("reached") != 0) {
+    fprintf(stderr, "request cancel selftest: %s ran on past its cancel\n",
+            what);
+    failures++;
+  }
+  failures += cancel_state_clear(what);
+  return failures;
+}
+
+#define CANCELS_ITSELF                                                         \
+  "(do (.qtest.cancel_self) (.time.sleep 300) (set reached 1) 0)"
+
+/* Every inbound q request evaluates inside the core's request-cancel scope,
+ * as a native request does: a ray_cancel_request() raised meanwhile stops
+ * it, sync, async or through a hook; its cancel ends with it; and a request
+ * nested in an outer one leaves the outer one's cancel as it was. */
+static int run_request_cancel_selftest(void) {
+  int failures = 0;
+  signal(SIGPIPE, SIG_IGN);
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  if (rt == NULL)
+    return 1;
+  q_env_register();
+  ray_t *f = ray_fn_vary(".qtest.cancel_self", RAY_FN_NONE, qtest_cancel_self);
+  int64_t sym = ray_sym_intern(".qtest.cancel_self", 18);
+  ray_env_bind(sym, f);
+  ray_release(f);
+  ray_poll_t *poll = ray_poll_create();
+  if (poll == NULL)
+    return 1;
+  ray_runtime_set_poll(poll);
+  char err[256];
+  bool outer_cancelled = false;
+
+  /* sync, evaluated as source text */
+  failures += cancelled_sync(
+      poll, ray_str(CANCELS_ITSELF, strlen(CANCELS_ITSELF)), "a sync request");
+
+  /* no carryover: the next request on a fresh connection runs to its end */
+  eval_setup("(set after 0)%s", "");
+  failures += cancel_exchange(poll, 1, ray_str("(set after (+ 1 2))", 19), 0,
+                              &outer_cancelled, err, sizeof err);
+  if (err[0] || eval_i64("after") != 3) {
+    fprintf(stderr, "request cancel selftest: the request after a cancelled "
+                    "one did not run (%s)\n", err[0] ? err : "no error");
+    failures++;
+  }
+  failures += cancel_state_clear("the request after a cancelled one");
+
+  /* a cancel raised before the request is not its own: begin sets it aside,
+   * and end puts it back, as for a native request */
+  ray_cancel_request();
+  eval_setup("(set after 0)%s", "");
+  failures += cancel_exchange(poll, 1, ray_str("(set after (+ 1 2))", 19), 0,
+                              &outer_cancelled, err, sizeof err);
+  if (err[0] || eval_i64("after") != 3) {
+    fprintf(stderr, "request cancel selftest: a cancel raised before the "
+                    "request stopped it (%s)\n", err[0] ? err : "no error");
+    failures++;
+  }
+  if (!cancel_bit_pending()) {
+    fprintf(stderr, "request cancel selftest: a request dropped a cancel "
+                    "raised before it\n");
+    failures++;
+  }
+  ray_cancel_state_reset_for_test();
+  failures += cancel_state_clear("a request after a stale cancel");
+
+  /* through `.q.on 'sync` */
+  eval_setup("(.q.on 'sync (fn [x] %s))", CANCELS_ITSELF);
+  failures += cancelled_sync(poll, ray_i64(5), "a sync hook");
+  q_hook_set(Q_HOOK_SYNC, NULL);
+
+  /* async: no reply, and it stops all the same */
+  eval_setup("(set reached 0)%s", "");
+  failures += cancel_exchange(poll, 0,
+                              ray_str(CANCELS_ITSELF, strlen(CANCELS_ITSELF)),
+                              0, &outer_cancelled, err, sizeof err);
+  if (err[0] || eval_i64("reached") != 0) {
+    fprintf(stderr, "request cancel selftest: an async request was answered "
+                    "or ran on past its cancel (%s)\n",
+            err[0] ? err : "no reply");
+    failures++;
+  }
+  failures += cancel_state_clear("an async request");
+
+  /* through `.q.on 'async` */
+  eval_setup("(set reached 0)%s", "");
+  eval_setup("(.q.on 'async (fn [x] %s))", CANCELS_ITSELF);
+  failures += cancel_exchange(poll, 0, ray_i64(5), 0, &outer_cancelled, err,
+                              sizeof err);
+  q_hook_set(Q_HOOK_ASYNC, NULL);
+  if (err[0] || eval_i64("reached") != 0) {
+    fprintf(stderr, "request cancel selftest: an async hook was answered "
+                    "or ran on past its cancel (%s)\n",
+            err[0] ? err : "no reply");
+    failures++;
+  }
+  failures += cancel_state_clear("an async hook");
+
+  /* an error after the cancel still closes the scope */
+  failures += cancel_exchange(poll, 1,
+                              ray_str("(do (.qtest.cancel_self) (+ 1 'a))", 34),
+                              0, &outer_cancelled, err, sizeof err);
+  if (!err[0]) {
+    fprintf(stderr, "request cancel selftest: a failing request was not "
+                    "answered an error\n");
+    failures++;
+  }
+  failures += cancel_state_clear("a failing request");
+
+  /* nested in an outer request: the q request's cancel ends with it ... */
+  eval_setup("(set reached 0)%s", "");
+  outer_cancelled = true;
+  failures += cancel_exchange(poll, 1,
+                              ray_str(CANCELS_ITSELF, strlen(CANCELS_ITSELF)),
+                              1, &outer_cancelled, err, sizeof err);
+  if (strstr(err, "cancel") == NULL && strstr(err, "interrupted") == NULL) {
+    fprintf(stderr, "request cancel selftest: a nested request was not "
+                    "answered cancel (%s)\n", err[0] ? err : "no error");
+    failures++;
+  }
+  if (outer_cancelled) {
+    fprintf(stderr, "request cancel selftest: a nested request's cancel "
+                    "cancelled the outer request\n");
+    failures++;
+  }
+  failures += cancel_state_clear("a nested request");
+
+  /* ... and the outer request's pending cancel outlives the q request, which
+   * does not see it */
+  eval_setup("(set after 0)%s", "");
+  outer_cancelled = false;
+  failures += cancel_exchange(poll, 1, ray_str("(set after (+ 1 2))", 19), 2,
+                              &outer_cancelled, err, sizeof err);
+  if (err[0] || eval_i64("after") != 3) {
+    fprintf(stderr, "request cancel selftest: the outer request's cancel "
+                    "stopped a nested request (%s)\n",
+            err[0] ? err : "no error");
+    failures++;
+  }
+  if (!outer_cancelled) {
+    fprintf(stderr, "request cancel selftest: a nested request dropped the "
+                    "outer request's cancel\n");
+    failures++;
+  }
+  failures += cancel_state_clear("an outer request's end");
+
+  /* no sync send waits: a process cancel raised before the request is
+   * cleared by its begin, as on native, and the request runs to its end */
+  eval_setup("(set after 0)%s", "");
+  ray_request_interrupt();
+  failures += request_without_send(poll, ray_str("(set after (+ 1 2))", 19),
+                                   err, sizeof err);
+  bool stale_pending = ray_interrupted();
+  ray_clear_interrupt();
+  if (err[0] || eval_i64("after") != 3) {
+    fprintf(stderr, "request cancel selftest: a process cancel raised before "
+                    "a request stopped it (%s)\n", err[0] ? err : "no error");
+    failures++;
+  }
+  if (stale_pending) {
+    fprintf(stderr, "request cancel selftest: a request left a process cancel "
+                    "it was not waiting for pending\n");
+    failures++;
+  }
+  failures += cancel_state_clear("a request after a process cancel");
+
+  /* a sync send waits for its reply as a native one does: a request the pump
+   * dispatches meanwhile runs to its end, and a process cancel raised before
+   * the wait is still pending after it, not cleared by that request's begin */
+  eval_setup("(set after 0)%s", "");
+  ray_request_interrupt();
+  failures += request_during_send(poll, ray_str("(set after (+ 1 2))", 19), err,
+                                  sizeof err);
+  bool still_pending = ray_interrupted();
+  ray_clear_interrupt();
+  if (err[0] || eval_i64("after") != 3) {
+    fprintf(stderr, "request cancel selftest: a request dispatched during a "
+                    "sync send did not run (%s)\n", err[0] ? err : "no error");
+    failures++;
+  }
+  if (!still_pending) {
+    fprintf(stderr, "request cancel selftest: a request dispatched during a "
+                    "sync send cleared the process cancel\n");
+    failures++;
+  }
+  failures += cancel_state_clear("a request dispatched during a sync send");
+
+  /* a request refused before evaluation is answered as before */
+  ray_poll_set_restricted(poll, true);
+  failures += cancel_exchange(poll, 1, ray_str("(+ 1 2)", 7), 0,
+                              &outer_cancelled, err, sizeof err);
+  ray_poll_set_restricted(poll, false);
+  if (strstr(err, "access") == NULL) {
+    fprintf(stderr, "request cancel selftest: restricted source text was not "
+                    "refused with access (%s)\n", err[0] ? err : "no error");
+    failures++;
+  }
+  failures += cancel_state_clear("a refused request");
+
+  ray_poll_destroy(poll);
+  ray_runtime_set_poll(NULL);
+  ray_runtime_destroy(rt);
+  printf("request cancel selftest: %s\n", failures ? "FAIL" : "ok");
+  return failures ? 1 : 0;
+}
+#endif
+
+/* run.sh passes `core_cancels`: whether the core's ops/ops.h declares
+ * ray_cancel_request_begin. A core that has it and a guard of 0 fails, as
+ * the scope would silently be missing. */
+static int request_cancel_selftest(bool core_cancels) {
+#if Q_HAVE_REQUEST_CANCEL
+  (void)core_cancels;
+  return run_request_cancel_selftest();
+#else
+  if (core_cancels) {
+    fprintf(stderr, "request cancel selftest: FAIL, the core has "
+                    "ray_cancel_request_begin but Q_HAVE_REQUEST_CANCEL is 0: "
+                    "define Q_HAVE_REQUEST_CANCEL=1\n");
+    return 1;
+  }
+  printf("request cancel selftest: skipped, the core lacks "
+         "ray_cancel_request_begin (core 8607b297), which "
+         "Q_HAVE_REQUEST_CANCEL needs\n");
+  return 0;
+#endif
+}
+
 /* ---- a trusted outbound connection on a restricted poll ------------------ */
 
 static int64_t read_frame_pumping(ray_poll_t *poll, int fd, uint8_t *out,
@@ -3642,6 +4071,9 @@ int main(int argc, char **argv) {
     return run_restricted_frame_selftest(strcmp(argv[2], "1") == 0);
   if (argc >= 3 && strcmp(argv[1], "--hook-scope-selftest") == 0)
     return run_hook_scope_selftest(strcmp(argv[2], "1") == 0);
+  /* argv[2]: 1 when the core declares ray_cancel_request_begin, else 0 */
+  if (argc >= 3 && strcmp(argv[1], "--request-cancel-selftest") == 0)
+    return request_cancel_selftest(strcmp(argv[2], "1") == 0);
   if (argc >= 2 && strcmp(argv[1], "--dispatch-source-selftest") == 0)
     return run_dispatch_source_selftest();
   if (argc >= 2 && strcmp(argv[1], "--trusted-connect-selftest") == 0)
