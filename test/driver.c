@@ -37,6 +37,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <signal.h>
@@ -2422,6 +2423,141 @@ static int run_q_auth_selftest(void) {
 #endif
 }
 
+
+/* Log in on `fd` (no password set) and send (+ 40 2): 0 when 42 comes back. */
+static int lp_query(ray_poll_t *poll, int fd) {
+  const uint8_t hello[] = {'a', 3, 0};
+  uint8_t reply = 0, frame[64], response[256];
+  if (send(fd, hello, sizeof hello, 0) != (ssize_t)sizeof hello)
+    return 1;
+  pump_poll(poll, 50);
+  if (recv(fd, &reply, 1, MSG_DONTWAIT) != 1 || reply != 3)
+    return 1;
+  size_t n = str_frame(frame, "(+ 40 2)");
+  if (send(fd, frame, n, 0) != (ssize_t)n)
+    return 1;
+  pump_poll(poll, 100);
+  ssize_t got = recv(fd, response, sizeof response, MSG_DONTWAIT);
+  int64_t answer = 0;
+  if (got < 17 || response[8] != 249)
+    return 1;
+  memcpy(&answer, response + 9, sizeof answer);
+  return answer != 42;
+}
+
+/* q_serve_at's port range, q_serve_port's readback and a listener's close,
+ * on loopback only. Port 0 needs Q_HAVE_LISTENER_PORT; without it, port 0
+ * must be refused. */
+static int run_listener_port_selftest(void) {
+  int failures = 0;
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  if (!rt)
+    return 1;
+  q_env_register();
+  ray_poll_t *poll = ray_poll_create();
+  if (!poll) {
+    ray_runtime_destroy(rt);
+    return 1;
+  }
+  ray_runtime_set_poll(poll);
+#define LP_FAIL(...)                                                           \
+  do {                                                                         \
+    fprintf(stderr, "listener port selftest: " __VA_ARGS__);                   \
+    failures++;                                                                \
+  } while (0)
+
+  const int bad[] = {-1, 65536, INT_MAX, INT_MIN};
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+    if (q_serve_at(poll, "127.0.0.1", bad[i]) >= 0)
+      LP_FAIL("port %d accepted\n", bad[i]);
+  if (q_serve_at(NULL, "127.0.0.1", 0) >= 0)
+    LP_FAIL("NULL poll accepted\n");
+  if (q_serve_at(poll, "not-an-ip", 0) >= 0)
+    LP_FAIL("bad host accepted for port 0\n");
+  if (q_serve_port(NULL, 0) != -1 || q_serve_port(poll, -1) != -1 ||
+      q_serve_port(poll, 1 << 20) != -1)
+    LP_FAIL("a non-listener id answered a port\n");
+
+  int fixed = free_tcp_port();
+  int64_t fid = q_serve_at(poll, "127.0.0.1", fixed);
+  if (fid < 0 || q_serve_port(poll, fid) != fixed)
+    LP_FAIL("fixed port %d read back as %d\n", fixed, q_serve_port(poll, fid));
+
+#if Q_HAVE_LISTENER_PORT
+  int64_t a = q_serve_at(poll, "127.0.0.1", 0);
+  int64_t b = q_serve_at(poll, "127.0.0.1", 0);
+  int pa = q_serve_port(poll, a), pb = q_serve_port(poll, b);
+  if (a < 0 || b < 0 || a == b || a == fid || b == fid)
+    LP_FAIL("ids %lld %lld (fixed %lld)\n", (long long)a, (long long)b,
+            (long long)fid);
+  if (pa <= 0 || pb <= 0 || pa == pb || pa == fixed || pb == fixed)
+    LP_FAIL("ports %d %d (fixed %d)\n", pa, pb, fixed);
+#ifdef RAY_POLL_LISTENER_AUTH_API
+  /* Not marked as the core's listener: per-listener auth is not honoured by
+   * q_accept, so the core must refuse to set it rather than report success. */
+  if (ray_poll_listener_port(poll, a) != -1)
+    LP_FAIL("core listener mark set on a q listener\n");
+  if (ray_poll_listener_auth_set(poll, a, "pw", true) == RAY_OK)
+    LP_FAIL("core accepted a per-listener setting for a q listener\n");
+#endif
+  int fa = pa > 0 ? tcp_connect_local(pa) : -1;
+  int fb = pb > 0 ? tcp_connect_local(pb) : -1;
+  if (fa < 0 || lp_query(poll, fa))
+    LP_FAIL("no answer on port 0 listener a (%d)\n", pa);
+  if (fb < 0 || lp_query(poll, fb))
+    LP_FAIL("no answer on port 0 listener b (%d)\n", pb);
+  /* Accepted connections are not q listeners. */
+  for (uint32_t i = 0; i < poll->n_sels; i++)
+    if ((int64_t)i != a && (int64_t)i != b && (int64_t)i != fid &&
+        q_serve_port(poll, (int64_t)i) != -1)
+      LP_FAIL("selector %u answered a port\n", i);
+
+  /* Close a: its port is refused, the connection it accepted and the other
+   * listener keep working. */
+  if (a >= 0)
+    ray_poll_deregister(poll, a);
+  pump_poll(poll, 20);
+  if (q_serve_port(poll, a) != -1)
+    LP_FAIL("closed listener still answers a port\n");
+  int again = pa > 0 ? tcp_connect_local(pa) : -1;
+  if (again >= 0) {
+    LP_FAIL("closed listener still accepts on %d\n", pa);
+    close(again);
+  }
+  if (fa >= 0) {
+    uint8_t frame[64], response[256];
+    size_t n = str_frame(frame, "(+ 40 2)");
+    int64_t answer = 0;
+    ssize_t got = -1;
+    if (send(fa, frame, n, 0) == (ssize_t)n) {
+      pump_poll(poll, 100);
+      got = recv(fa, response, sizeof response, MSG_DONTWAIT);
+    }
+    if (got >= 17)
+      memcpy(&answer, response + 9, sizeof answer);
+    if (got < 17 || response[8] != 249 || answer != 42)
+      LP_FAIL("connection lost with its listener\n");
+  }
+  if (q_serve_port(poll, b) != pb)
+    LP_FAIL("listener b lost its port\n");
+  if (fa >= 0)
+    close(fa);
+  if (fb >= 0)
+    close(fb);
+  pump_poll(poll, 20);
+#else
+  if (q_serve_at(poll, "127.0.0.1", 0) >= 0)
+    LP_FAIL("port 0 accepted without Q_HAVE_LISTENER_PORT\n");
+#endif
+#undef LP_FAIL
+  ray_poll_destroy(poll);
+  ray_runtime_set_poll(NULL);
+  ray_runtime_destroy(rt);
+  q_hooks_release();
+  printf("listener port selftest: %s (port 0 %s)\n", failures ? "FAIL" : "ok",
+         Q_HAVE_LISTENER_PORT ? "supported" : "refused");
+  return failures ? 1 : 0;
+}
 /* A q server for one connection: answers the login, then copies every byte
  * it receives to `report`. `lfd` is already listening. */
 static pid_t recording_peer(int lfd, int report) {
@@ -3673,6 +3809,8 @@ int main(int argc, char **argv) {
     return run_q_cli_selftest();
   if (argc >= 2 && strcmp(argv[1], "--q-auth-selftest") == 0)
     return run_q_auth_selftest();
+  if (argc >= 2 && strcmp(argv[1], "--listener-port-selftest") == 0)
+    return run_listener_port_selftest();
 
   if (argc >= 3 && strcmp(argv[1], "--serve-args") == 0)
     return run_server_args(argc - 1, argv + 1);

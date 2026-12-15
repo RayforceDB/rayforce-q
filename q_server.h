@@ -65,6 +65,22 @@
 #endif
 #endif
 
+/* Q_HAVE_LISTENER_PORT: 1 when the core's ray_sock_listen_at takes port 0
+ * (core #2646, 58479957, first released in v3.6.0), so q_serve_at may ask the
+ * kernel for a free port. No macro marks that change. RAY_POLL_LISTENER_AUTH_API
+ * (core #2821) landed after it, so a core that defines it stands in; v3.6.0
+ * itself and a dev core between #2646 and #2821 get 0 (port 0 refused, as
+ * before) unless you define Q_HAVE_LISTENER_PORT 1 before including
+ * q_server.h. Do not define it 1 for an older core: its listen does not
+ * handle port 0 on every OS. */
+#ifndef Q_HAVE_LISTENER_PORT
+#ifdef RAY_POLL_LISTENER_AUTH_API
+#define Q_HAVE_LISTENER_PORT 1
+#else
+#define Q_HAVE_LISTENER_PORT 0
+#endif
+#endif
+
 /* Register a Q-protocol listener on `poll`, bound to TCP `port`. Returns the
  * poll selector id (>= 0) on success, or -1 on failure. If the poll was put in
  * restricted mode with ray_poll_set_restricted(), each accepted connection
@@ -81,8 +97,25 @@ int q_journal_size_ok(int64_t size);
 /* As q_serve, but bound to one IPv4 address (e.g. "127.0.0.1"). A NULL or
  * empty host is q_serve's wildcard bind; a host that is not an IPv4 address
  * fails (-1) rather than widening to all interfaces. Callers exposed to
- * untrusted networks should pass an explicit address. */
+ * untrusted networks should pass an explicit address.
+ *
+ * Port: 1..65535, or 0 with Q_HAVE_LISTENER_PORT for a free port the kernel
+ * picks (q_serve_port reads it back); 0 is refused (-1) on an older core.
+ * Every listener on a poll shares the poll's password and role
+ * (ray_poll_auth_set, ray_poll_set_restricted): a per-listener setting
+ * (ray_poll_listener_auth_set) does not apply to q listeners yet, and the
+ * core refuses one for a q listener's id. */
 int64_t q_serve_at(ray_poll_t *poll, const char *host, int port);
+
+/* The TCP port the q listener `id` (what q_serve or q_serve_at returned) is
+ * bound to, or -1 when `id` is not a q listener of `poll` (never was, or was
+ * closed). Works on every supported core, also for a fixed port. Stop a
+ * listener with ray_poll_deregister(poll, id): its port is free again and the
+ * connections it accepted stay open. Ids are reused: one kept past its
+ * listener's close may name a later listener. Call from the poll's thread.
+ * The core's ray_poll_listener_port answers -1 for a q listener: it is not
+ * given the core's listener mark while it ignores per-listener auth. */
+int q_serve_port(ray_poll_t *poll, int64_t id);
 
 /* ===== Outbound connections =====
  *

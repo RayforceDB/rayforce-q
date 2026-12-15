@@ -1442,10 +1442,17 @@ static void q_on_close(ray_poll_t *poll, ray_selector_t *sel) {
 int64_t q_serve_at(ray_poll_t *poll, const char *host, int port) {
   if (poll == NULL)
     return -1;
+#if Q_HAVE_LISTENER_PORT
+  if (port < 0 || port > 65535) {
+    fprintf(stderr, "q: invalid port %d (expected 0..65535)\n", port);
+    return -1;
+  }
+#else
   if (port < 1 || port > 65535) {
     fprintf(stderr, "q: invalid port %d (expected 1..65535)\n", port);
     return -1;
   }
+#endif
   int bound = host != NULL && *host != '\0';
   /* A NULL or empty host is the wildcard; a host that is not an IPv4 address
    * fails the bind loudly, never falling back to all interfaces. */
@@ -1472,6 +1479,12 @@ int64_t q_serve_at(ray_poll_t *poll, const char *host, int port) {
     return -1;
   }
   q_hooks_anchor(poll);
+  /* Port 0 asked the kernel for one: log the port it gave. */
+  if (port == 0) {
+    int got = q_serve_port(poll, id);
+    if (got > 0)
+      port = got;
+  }
   if (bound)
     fprintf(stderr, "q: listening on %s:%d (Rayfall over the Q wire)\n", host,
             port);
@@ -1482,6 +1495,30 @@ int64_t q_serve_at(ray_poll_t *poll, const char *host, int port) {
 
 int64_t q_serve(ray_poll_t *poll, int port) {
   return q_serve_at(poll, NULL, port);
+}
+
+/* The listener is deliberately not given the core's listener mark
+ * (sel->listener, core #2646): with it, ray_poll_listener_auth_set would
+ * accept this id and report success although q_accept does not read a
+ * per-listener password or role. The close callback tells a q listener from
+ * a q connection, or another wire's selector, that has the id now. */
+int q_serve_port(ray_poll_t *poll, int64_t id) {
+  if (poll == NULL || id < 0)
+    return -1;
+  ray_selector_t *sel = ray_poll_get(poll, id);
+  if (sel == NULL || sel->type != RAY_SEL_SOCKET ||
+      sel->close_fn != q_close_listener)
+    return -1;
+  struct sockaddr_storage ss;
+  socklen_t len = (socklen_t)sizeof ss;
+  memset(&ss, 0, sizeof ss);
+  if (getsockname((int)sel->fd, (struct sockaddr *)&ss, &len) != 0)
+    return -1;
+  if (ss.ss_family == AF_INET)
+    return (int)ntohs(((struct sockaddr_in *)&ss)->sin_port);
+  if (ss.ss_family == AF_INET6)
+    return (int)ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+  return -1;
 }
 
 /* ===================== Outbound connections ===============================
