@@ -129,11 +129,13 @@ Every q connection, inbound or attached, takes a fresh generation when it is
 created; it starts at 1 and is never reused in the process, so 0 always means
 "not an open q connection" (also a NULL poll, the listener's id, a free slot
 or one being torn down). For an inbound connection, read it in the OPEN hook
-from `q_conn_current()`. Nothing runs on the poll between your check and the
-call that follows it, and `q_conn_send` checks the generation itself across
-the handlers it dispatches while it waits, so the getter is all a binding
-needs. The existing calls are unchanged: without the check they act on
-whatever connection is in the slot.
+from `q_conn_current()`; it is taken when the connection is accepted, but
+`q_conn_post` refuses the connection until the handshake finishes, so the
+OPEN hook is the first place a binding sees its id. Nothing runs on the poll
+between your check and the call that follows it, and `q_conn_send` checks the
+generation itself across the handlers it dispatches while it waits, so the
+getter is all a binding needs. The existing calls are unchanged: without the
+check they act on whatever connection is in the slot.
 
 Your glue does two jobs:
 

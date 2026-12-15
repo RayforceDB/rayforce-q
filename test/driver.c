@@ -26,6 +26,7 @@
 
 #include "core/poll.h"    /* ray_poll_create / run / destroy        */
 #include "core/runtime.h" /* ray_runtime_set_poll                   */
+#include "lang/env.h"     /* ray_env_bind, ray_env_bind_flat, ray_fn_unary */
 #include "lang/eval.h"    /* ray_eval_set_restricted                */
 #include "q.h"            /* q_decode / q_connect / q_exchange      */
 #include "q_server.h"     /* q_serve                                */
@@ -2563,20 +2564,46 @@ static int conn_gen_check(int ok, const char *what) {
   return ok ? 0 : 1;
 }
 
+/* (.qtest.gen handle) -> q_conn_gen of the handle, as an i64. Test-only: it
+ * lets a Rayfall hook read the generation the core gives its own connection,
+ * which no other Rayfall verb exposes. */
+static ray_t *tb_gen(ray_t *handle) {
+  if (handle == NULL || RAY_IS_ERR(handle) || handle->type != -RAY_I64)
+    return ray_error("type", ".qtest.gen: handle must be an i64");
+  ray_poll_t *poll = (ray_poll_t *)ray_runtime_get_poll();
+  return ray_i64((int64_t)q_conn_gen(poll, handle->i64));
+}
+
+static void tb_bind_gen(void) {
+  int64_t id = ray_sym_intern(".qtest.gen", 10);
+  ray_t *f = ray_fn_unary(".qtest.gen", RAY_FN_NONE, tb_gen);
+  ray_env_bind(id, f);
+  ray_env_bind_flat(id, f);
+  ray_release(f);
+}
+
 /* q_conn_gen tells a handle's connection from the next one the poll puts in
  * the same slot: nonzero and distinct while each is open, 0 once it is gone
- * (closed by the embedder or by the peer), 0 for anything that is not a q
- * connection, and the same for an inbound connection as for an attached one. */
+ * (closed by the embedder or by the peer, or being torn down: the CLOSE hook
+ * reads 0), 0 for anything that is not a q connection, and the same for an
+ * inbound connection as for an attached one. An inbound connection has its
+ * generation from accept, so a pending handshake already has one, and
+ * q_conn_post refuses it until the handshake finishes. */
 static int run_conn_gen_selftest(void) {
   int failures = 0;
+  int sv[2];
+  ray_poll_t *poll = NULL;
   signal(SIGPIPE, SIG_IGN);
   ray_runtime_t *rt = ray_runtime_create(0, NULL);
   if (rt == NULL)
     return 1;
   q_env_register();
-  ray_poll_t *poll = ray_poll_create();
-  if (poll == NULL)
+  tb_bind_gen();
+  poll = ray_poll_create();
+  if (poll == NULL) {
+    ray_runtime_destroy(rt);
     return 1;
+  }
   ray_runtime_set_poll(poll);
 
   failures += conn_gen_check(q_conn_gen(NULL, 0) == 0, "NULL poll gave a gen");
@@ -2585,9 +2612,10 @@ static int run_conn_gen_selftest(void) {
                              "an id past the table gave a gen");
 
   /* 1. attached, closed by the embedder, slot reused */
-  int sv[2];
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
-    return 1;
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+    failures++;
+    goto teardown;
+  }
   int64_t a = q_conn_attach(poll, sv[0]);
   uint64_t ga = q_conn_gen(poll, a);
   failures += conn_gen_check(a >= 0 && ga != 0,
@@ -2598,8 +2626,10 @@ static int run_conn_gen_selftest(void) {
   failures += conn_gen_check(q_conn_gen(poll, a) == 0,
                              "a closed connection kept its gen");
 
-  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
-    return 1;
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+    failures++;
+    goto teardown;
+  }
   int64_t b = q_conn_attach(poll, sv[0]);
   uint64_t gb = q_conn_gen(poll, b);
   failures += conn_gen_check(b == a,
@@ -2614,15 +2644,70 @@ static int run_conn_gen_selftest(void) {
   failures += conn_gen_check(q_conn_gen(poll, b) == 0,
                              "a connection the peer closed kept its gen");
 
-  /* 3. inbound: the listener's id has none, an accepted connection has one,
-   * the same one its OPEN hook sees */
+  /* 3. many cycles: every attach takes a larger gen than the one before, and
+   * each one reads 0 once closed, whichever slot and address it reuses */
+  uint64_t last = gb;
+  for (int i = 0; i < 64; i++) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+      failures++;
+      goto teardown;
+    }
+    int64_t id = q_conn_attach(poll, sv[0]);
+    if (id < 0) {
+      close(sv[0]);
+      close(sv[1]);
+      failures++;
+      goto teardown;
+    }
+    uint64_t g = q_conn_gen(poll, id);
+    failures += conn_gen_check(g != 0 && g > last,
+                               "a new connection did not get a larger gen");
+    last = g;
+    q_conn_close(poll, id);
+    close(sv[1]);
+    failures += conn_gen_check(q_conn_gen(poll, id) == 0,
+                               "a cycled connection kept its gen");
+  }
+
+  /* 4. inbound: the listener's id has none, an accepted connection has one,
+   * the same one its OPEN hook sees, and 0 in its CLOSE hook (torn down) */
   int port = free_tcp_port();
   int64_t lid = q_serve(poll, port);
   failures += conn_gen_check(lid >= 0, "cannot listen");
   failures += conn_gen_check(q_conn_gen(poll, lid) == 0,
                              "the listener has a gen");
   eval_setup("(set ih -1)", NULL);
-  eval_setup("(.q.on 'open (fn [h] (set ih h)))", NULL);
+  eval_setup("(set og -1)", NULL);
+  eval_setup("(set cg -1)", NULL);
+  eval_setup("(.q.on 'open (fn [h] (do (set ih h) (set og (.qtest.gen h)))))",
+             NULL);
+  eval_setup("(.q.on 'close (fn [h] (set cg (.qtest.gen h))))", NULL);
+
+  /* A handshake still pending: the connection has a gen (taken at accept),
+   * and q_conn_post refuses it, as it is not yet established. */
+  int pend = tcp_connect_local(port);
+  const uint8_t half[] = {'u'};
+  if (pend < 0 || send(pend, half, sizeof half, 0) != (ssize_t)sizeof half)
+    failures++;
+  pump_poll(poll, 100);
+  int64_t pid = -1;
+  for (int64_t id = 0; id < 64 && pid < 0; id++)
+    if (q_conn_gen(poll, id) != 0)
+      pid = id;
+  failures += conn_gen_check(pid >= 0,
+                             "a pending inbound connection has no gen");
+  if (pid >= 0) {
+    ray_t *msg = ray_i64(1);
+    ray_t *e = q_conn_post(poll, pid, msg);
+    failures += conn_gen_check(e != NULL && RAY_IS_ERR(e),
+                               "a pending connection took a post");
+    release_any(e);
+    ray_release(msg);
+  }
+  if (pend >= 0)
+    close(pend);
+  pump_poll(poll, 100);
+
   const uint8_t login[] = {'u', 3, 0};
   uint8_t buf[64];
   int c = tcp_connect_local(port);
@@ -2632,15 +2717,21 @@ static int run_conn_gen_selftest(void) {
   drain_now(c, buf, sizeof buf);
   int64_t ih = eval_i64("ih");
   uint64_t gi = q_conn_gen(poll, ih);
-  failures += conn_gen_check(ih >= 0 && gi != 0 && gi > gb,
+  failures += conn_gen_check(ih >= 0 && gi != 0 && gi > last,
                              "an inbound connection has no fresh gen");
+  failures += conn_gen_check(eval_i64("og") == (int64_t)gi,
+                             "the OPEN hook saw another gen");
   close(c);
   for (int i = 0; i < 50 && q_conn_gen(poll, ih) != 0; i++)
     ray_poll_run_for(poll, 10);
   failures += conn_gen_check(q_conn_gen(poll, ih) == 0,
                              "a closed inbound connection kept its gen");
+  failures += conn_gen_check(eval_i64("cg") == 0,
+                             "the CLOSE hook saw a live gen");
   q_hook_set(Q_HOOK_OPEN, NULL);
+  q_hook_set(Q_HOOK_CLOSE, NULL);
 
+teardown:
   ray_poll_destroy(poll);
   ray_runtime_set_poll(NULL);
   ray_runtime_destroy(rt);
