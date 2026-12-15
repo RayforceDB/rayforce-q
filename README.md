@@ -136,6 +136,8 @@ int    q_connect(const char *host, int port, const char *user,
 /* q_connect with the keepalive chosen: Q_KEEPALIVE_AUTO, Q_KEEPALIVE_OFF, or a budget in ms. */
 int    q_connect_opts(const char *host, int port, const char *user,
                       const char *password, int timeout_ms, int keepalive_ms);
+/* After Q_ERR_SOCKET from a host that does not resolve: its EAI_* code; else 0. */
+int    q_connect_gai_error(void);
 int    q_close(int fd);
 ray_t *q_send(int fd, ray_t *msg, char *err, size_t n);    /* -> ray_t*, or NULL + err */
 

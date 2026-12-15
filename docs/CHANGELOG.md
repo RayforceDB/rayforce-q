@@ -23,6 +23,21 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   fd, flags)` takes `Q_CONN_TRUSTED`. `q_conn_attach(poll, fd)` is
   `q_conn_attach_opts(poll, fd, 0)`, and unknown flag bits return -1 with the
   fd untouched.
+- **`q_connect_gai_error()`** returns the `getaddrinfo` code (`EAI_*`, for
+  `gai_strerror`) when the calling thread's latest `q_connect` or
+  `q_connect_opts` returned `Q_ERR_SOCKET` because the host did not resolve,
+  and 0 otherwise.
+
+### Fixed
+
+- **`q_connect` leaves errno naming the failure** (#82). Return codes are
+  unchanged. A refused connect with a timeout left `EINPROGRESS` and now leaves
+  the `SO_ERROR` code (`ECONNREFUSED`), as the same connect without a timeout
+  did. `Q_ERR_TIMEOUT` leaves `ETIMEDOUT`. A host that does not resolve kept
+  whatever errno an earlier call had left; errno is now 0 (the cause, with
+  `EAI_SYSTEM`) and the reason is in `q_connect_gai_error()`. A NULL or empty
+  host or a port outside 1..65535 leaves `EINVAL`. The `close` and
+  `freeaddrinfo` after a failed connect no longer overwrite it.
 
 ### Notes
 
