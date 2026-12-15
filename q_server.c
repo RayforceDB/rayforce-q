@@ -1339,9 +1339,24 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
     (void)journaled;
 #endif
     evaluated = req != NULL && !RAY_IS_ERR(req);
+#if Q_HAVE_REQUEST_CANCEL
+    /* The core's request-cancel scope, as native dispatch opens it: a
+     * ray_cancel_request() raised while this request evaluates stops it
+     * (`cancel`), ends with it, and leaves an outer request's cancel as it
+     * was. A cancel pending before begin is set aside and is back after
+     * end. begin also clears a process cancel while no sync send waits, as
+     * native dispatch does. Errors are values, so end always runs. */
+    ray_cancel_save_t cancel_save;
+    if (evaluated)
+      ray_cancel_request_begin(&cancel_save);
+#endif
     result = req ? eval_request(req, hdr.msgtype)
                  : ray_error("q server: malformed request", "%s",
                              err[0] ? err : "q server: decode failed");
+#if Q_HAVE_REQUEST_CANCEL
+    if (evaluated)
+      ray_cancel_request_end(&cancel_save);
+#endif
 #ifdef RAY_IPC_HAS_SET_AUTO_JOURNAL_EVAL
     ray_ipc_set_auto_journal_eval(prev_scope);
 #endif

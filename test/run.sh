@@ -131,6 +131,14 @@ echo "running hook scope selftest..."
 echo "running dispatch source selftest..."
 "$DRIVER" --dispatch-source-selftest
 
+# Whether the core has ray_cancel_request_begin, which Q_HAVE_REQUEST_CANCEL
+# stands for: the driver fails the selftest when it does and the guard is 0.
+CORE_CANCELS=0
+grep -q ray_cancel_request_begin "${CORE_SRC:-/nonexistent}/ops/ops.h" 2>/dev/null && CORE_CANCELS=1
+
+echo "running request cancel selftest..."
+"$DRIVER" --request-cancel-selftest "$CORE_CANCELS"
+
 echo "running trusted connect selftest..."
 "$DRIVER" --trusted-connect-selftest
 
