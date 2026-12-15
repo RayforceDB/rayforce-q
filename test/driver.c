@@ -2084,6 +2084,181 @@ static int frame_limit_listener_checks(const char *host, int port) {
   return failures;
 }
 
+/* One q_conn_send_ex round-trip on a connection whose peer writes `msg`
+ * (NULL: the peer hangs up without writing; a recv timeout of `timeout_ms`
+ * when > 0) and checks what comes back: an error or not, its code (NULL: any),
+ * whether it is local, and whether the handle outlived it. q_conn_send must
+ * return the same thing on a second, identical exchange. */
+static int send_origin_case(ray_poll_t *poll, const char *what,
+                            const uint8_t *msg, int64_t len, int timeout_ms,
+                            int want_err, const char *want_code,
+                            int want_local, int want_open) {
+  int failures = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+      perror("send origin selftest: socketpair");
+      return 1;
+    }
+    pid_t pid = -1;
+    if (msg != NULL)
+      pid = fake_peer(sv, msg, len);
+    else if (timeout_ms <= 0)
+      close(sv[1]);
+    if (timeout_ms > 0) {
+      struct timeval tv = {.tv_sec = 0, .tv_usec = timeout_ms * 1000};
+      setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    }
+    int64_t id = q_conn_attach(poll, sv[0]);
+    if (id < 0) {
+      fprintf(stderr, "send origin selftest: %s: attach failed\n", what);
+      close(sv[0]);
+      if (msg == NULL && timeout_ms > 0)
+        close(sv[1]);
+      if (pid > 0)
+        waitpid(pid, NULL, 0);
+      return failures + 1;
+    }
+    ray_t *ask = ray_str("::", 2);
+    int local = -1;
+    alarm(30);
+    ray_t *r = pass == 0 ? q_conn_send_ex(poll, id, ask, &local)
+                         : q_conn_send(poll, id, ask);
+    alarm(0);
+    ray_release(ask);
+    int open = q_conn_is_handle(poll, id);
+    int is_err = r != NULL && RAY_IS_ERR(r);
+    const char *code = is_err ? ray_err_code(r) : "";
+    int bad = r == NULL || is_err != want_err || open != want_open ||
+              (want_code != NULL && strcmp(code, want_code) != 0) ||
+              (pass == 0 && local != want_local);
+    if (bad) {
+      fprintf(stderr,
+              "send origin selftest: %s (%s): error=%d code=%s local=%d "
+              "open=%d; want error=%d code=%s local=%d open=%d\n",
+              what, pass == 0 ? "q_conn_send_ex" : "q_conn_send", is_err,
+              code, local, open, want_err, want_code ? want_code : "*",
+              want_local, want_open);
+      failures++;
+    }
+    release_any(r);
+    q_conn_close(poll, id);
+    if (msg == NULL && timeout_ms > 0)
+      close(sv[1]);
+    if (pid > 0)
+      waitpid(pid, NULL, 0);
+  }
+  return failures;
+}
+
+/* --send-origin-selftest: q_conn_send_ex tells the peer's answer, an error
+ * included, from this module's own errors, whatever the error's code. The
+ * peers are forked fakes on a socketpair writing synthetic frames. */
+static int run_send_origin_selftest(void) {
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  ray_poll_t *poll = rt ? ray_poll_create() : NULL;
+  if (poll == NULL) {
+    fprintf(stderr, "send origin selftest: failed to create runtime/poll\n");
+    if (rt)
+      ray_runtime_destroy(rt);
+    return 1;
+  }
+  int failures = 0;
+  int64_t len = 0;
+  uint8_t *m;
+
+  /* the peer answers a value */
+  failures += send_origin_case(poll, "value", IDENTITY_REPLY,
+                               sizeof IDENTITY_REPLY, 0, 0, NULL, 0, 1);
+
+  /* the peer signals errors whose text is one of this module's codes */
+  static const char *const peer_codes[] = {"io", "timeout", "handle", "empty"};
+  for (size_t i = 0; i < sizeof peer_codes / sizeof *peer_codes; i++) {
+    uint8_t body[16] = {0x80};
+    size_t n = strlen(peer_codes[i]);
+    memcpy(body + 1, peer_codes[i], n + 1);
+    for (int compress = 0; compress < 2; compress++) {
+      m = test_message(2, body, (int64_t)n + 2, compress, NULL, 0,
+                       &len);
+      char what[64];
+      snprintf(what, sizeof what, "peer '%s%s", peer_codes[i],
+               compress ? ", compressed" : "");
+      failures += m ? send_origin_case(poll, what, m, len, 0, 1,
+                                       peer_codes[i], 0, 1)
+                    : 1;
+      free(m);
+    }
+  }
+
+  /* an error frame whose text never ends does not decode: local */
+  static const uint8_t unterminated[] = {0x80, 'i', 'o'};
+  m = test_message(2, unterminated, sizeof unterminated, 0, NULL,
+                   0, &len);
+  failures += m ? send_origin_case(poll, "unterminated error frame", m, len, 0,
+                                   1, NULL, 1, 1)
+                : 1;
+  free(m);
+
+  /* a long vector that claims 5 items and carries none: local */
+  static const uint8_t short_vec[] = {7, 0, 5, 0, 0, 0};
+  m = test_message(2, short_vec, sizeof short_vec, 0, NULL, 0,
+                   &len);
+  failures += m ? send_origin_case(poll, "truncated vector", m, len, 0, 1,
+                                   NULL, 1, 1)
+                : 1;
+  free(m);
+
+  /* an error frame with bytes after it does not decode: local */
+  static const uint8_t trailing[] = {0x80, 'i', 'o', 0, 1};
+  m = test_message(2, trailing, sizeof trailing, 0, NULL, 0,
+                   &len);
+  failures += m ? send_origin_case(poll, "error frame with trailing bytes", m,
+                                   len, 0, 1, NULL, 1, 1)
+                : 1;
+  free(m);
+
+  /* a RESPONSE with no body: local `empty` */
+  static const uint8_t empty_reply[] = {1, 2, 0, 0, 8, 0, 0, 0};
+  failures += send_origin_case(poll, "empty response", empty_reply,
+                               sizeof empty_reply, 0, 1, "empty", 1, 1);
+
+  /* the peer hangs up before it answers: local `io`, handle gone */
+  failures += send_origin_case(poll, "peer closed", NULL, 0, 0, 1, "io", 1, 0);
+
+  /* the peer never answers: local `timeout`, handle gone */
+  failures +=
+      send_origin_case(poll, "silent peer", NULL, 0, 200, 1, "timeout", 1, 0);
+
+  /* not a connection at all: local `handle`, *local written; NULL allowed */
+  ray_t *ask = ray_str("::", 2);
+  int local = -1;
+  ray_t *r = q_conn_send_ex(poll, 123456, ask, &local);
+  if (r == NULL || !RAY_IS_ERR(r) || strcmp(ray_err_code(r), "handle") != 0 ||
+      local != 1) {
+    fprintf(stderr, "send origin selftest: bad handle: local=%d\n", local);
+    failures++;
+  }
+  release_any(r);
+  r = q_conn_send_ex(poll, 123456, ask, NULL);
+  if (r == NULL || !RAY_IS_ERR(r) || strcmp(ray_err_code(r), "handle") != 0) {
+    fprintf(stderr, "send origin selftest: bad handle, NULL local\n");
+    failures++;
+  }
+  release_any(r);
+  r = q_conn_send_ex(NULL, 0, ask, &local);
+  if (r == NULL || !RAY_IS_ERR(r) || local != 1) {
+    fprintf(stderr, "send origin selftest: NULL poll: local=%d\n", local);
+    failures++;
+  }
+  release_any(r);
+  ray_release(ask);
+
+  ray_poll_destroy(poll);
+  ray_runtime_destroy(rt);
+  printf("send origin selftest: %s\n", failures ? "FAIL" : "ok");
+  return failures ? 1 : 0;
+}
+
 /* --frame-limit-selftest HOST PORT: a connection rayforce-q opened takes
  * frames up to 2 GiB and closes on a push it cannot decode. One the listener
  * at HOST:PORT accepted keeps 256 MiB and survives such a push. */
@@ -3666,6 +3841,8 @@ int main(int argc, char **argv) {
 
   if (argc >= 2 && strcmp(argv[1], "--exchange-selftest") == 0)
     return run_exchange_selftest();
+  if (argc >= 2 && strcmp(argv[1], "--send-origin-selftest") == 0)
+    return run_send_origin_selftest();
 
   if (argc >= 2 && strcmp(argv[1], "--journal-bound-selftest") == 0)
     return run_journal_bound_selftest();

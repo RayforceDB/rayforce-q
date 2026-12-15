@@ -131,8 +131,34 @@ int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags);
  * may be a RAY_ERROR from the peer or a local io/handle error. When the
  * budget inherited at attach time runs out first, the connection is closed
  * (a late RESPONSE must not be taken for the next request's reply) and a
- * `timeout` error is returned; the handle is then no longer open. */
+ * `timeout` error is returned; the handle is then no longer open. The code
+ * alone does not say whether an error is the peer's or local: use
+ * q_conn_send_ex for that. */
 ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg);
+
+/* As q_conn_send, and says where an error came from, which the error's code
+ * cannot: a q peer can signal any text, `'io`, `'timeout` and `'handle`
+ * included, and its error arrives as a RAY_ERROR with that text as code and
+ * message. The result, codes, messages and ownership are exactly
+ * q_conn_send's; `local` may be NULL, which makes this q_conn_send.
+ *
+ * When `local` is not NULL, *local is always written:
+ *   0  the result is what the peer answered: a value, or the error the peer
+ *      signalled. The exchange completed and the connection stays open.
+ *   1  the result is an error of this module's own: the exchange was refused
+ *      or failed. That covers `handle` (not an open connection), `io` for a
+ *      nested sync send on a busy handle, an encode failure, a failed or
+ *      timed-out write or wait, a connection closed before its RESPONSE
+ *      (including one closed by a frame dispatched while waiting), a failed
+ *      recv, and a RESPONSE that was empty or did not decode. After the
+ *      write has failed, a timeout, or a close, the handle is no longer
+ *      open; check q_conn_is_handle rather than infer it from the code.
+ * A local error never comes from the peer's text, so a binding can map
+ * local errors to its own I/O kind and pass peer errors through as the
+ * peer's, whatever their code. The local codes are unchanged (`handle`,
+ * `io`, `send`, `timeout`, `empty`, `q client: malformed response`); rely
+ * on *local, not on the code or on the message text. */
+ray_t *q_conn_send_ex(ray_poll_t *poll, int64_t id, ray_t *msg, int *local);
 
 /* Send `msg` as a q ASYNC frame on an open connection, inbound or outbound,
  * and return at once: the frame is written straight away when the socket takes
