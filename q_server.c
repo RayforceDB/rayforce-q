@@ -1674,7 +1674,7 @@ int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags) {
   return id;
 }
 
-ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
+static ray_t *q_conn_send_once(ray_poll_t *poll, int64_t id, ray_t *msg) {
   ray_selector_t *sel = poll ? ray_poll_get(poll, id) : NULL;
   if (sel == NULL || sel->close_fn != q_on_close || sel->data == NULL ||
       ((q_conn_t *)sel->data)->magic != Q_CONN_MAGIC ||
@@ -1752,6 +1752,23 @@ ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
       return ray_error("io", "q: recv failed");
     }
   }
+}
+
+ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
+#if Q_HAVE_REQUEST_CANCEL
+  /* A sync send waits for its reply as native sync_send does (ipc.c): while
+   * it waits, a process cancel (Ctrl-C) is its to forward. The pump below
+   * dispatches inbound requests meanwhile, and their request-cancel scope
+   * clears a process cancel only while no sync send waits, so the waiter
+   * count is what keeps that cancel from being erased. Counted around the
+   * whole send, so every return path is covered. */
+  ray_cancel_waiter(1);
+  ray_t *reply = q_conn_send_once(poll, id, msg);
+  ray_cancel_waiter(-1);
+  return reply;
+#else
+  return q_conn_send_once(poll, id, msg);
+#endif
 }
 
 ray_t *q_conn_post(ray_poll_t *poll, int64_t id, ray_t *msg) {
