@@ -6,6 +6,18 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
 
 ### Added
 
+- **`q_conn_send_ex` says whether an error is the peer's or local.**
+  `q_conn_send` returns a RAY_ERROR both when the peer answered with one and
+  when the exchange failed, and a q peer can signal any text as its code
+  (`'io`, `'timeout`, `'handle`), so a binding could not tell them apart.
+  `q_conn_send_ex(poll, id, msg, &local)` returns exactly what `q_conn_send`
+  does and sets `local` to 1 for this module's own error (a refused send, a
+  failed write or wait, a timeout, a connection closed before its RESPONSE, a
+  RESPONSE that was empty or did not decode) and to 0 for what the peer
+  answered, an error included. `local` may be NULL. `q_conn_send` is
+  unchanged in signature, codes and behaviour; a timed-out send still answers
+  `timeout`.
+
 - **`.q.connect ... 'trusted` opens a trusted outbound connection.** Under
   `-U` (a poll set with `ray_poll_set_restricted`), a connection the script
   opens with `.q.connect` is restricted like an inbound one, so a subscriber

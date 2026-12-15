@@ -143,8 +143,10 @@ static uint64_t q_conn_gen_next = 1;
  * the header and body reads; `cap` accumulates the last byte seen during the
  * NUL-terminated handshake (the capability byte sits just before the NUL).
  *
- * The sync_* triple is the outbound side's round-trip slot: q_conn_send parks
- * on the connection and the rx machine deposits the RESPONSE frame here. */
+ * The sync_* fields are the outbound side's round-trip slot: q_conn_send parks
+ * on the connection and the rx machine deposits the RESPONSE frame here, with
+ * sync_local saying whether it is the peer's answer or this module's error
+ * about a RESPONSE it could not use (q_conn_send_ex reports it). */
 typedef struct {
   uint32_t magic;
   uint64_t gen; /* never reused: tells this connection from the one that takes its slot */
@@ -154,6 +156,7 @@ typedef struct {
   int hs_len;
   uint8_t sync_waiting; /* a q_conn_send is parked on this connection */
   uint8_t sync_ready;   /* its RESPONSE has been deposited below      */
+  uint8_t sync_local;   /* sync_resp is our error, not the peer's answer */
   uint8_t outbound;     /* q_conn_attach client side; may receive RESPONSE */
   uint8_t restricted;   /* reject source and restrict peer expressions     */
   uint8_t established;  /* handshake done: frames flow, posts are allowed  */
@@ -1168,6 +1171,7 @@ static ray_t *q_read_header(ray_poll_t *poll, ray_selector_t *sel) {
     }
     if (cd->sync_waiting && !cd->sync_ready) {
       cd->sync_resp = ray_error("empty", "q: empty response body");
+      cd->sync_local = 1;
       cd->sync_ready = 1;
     }
     ray_poll_rx_request(poll, sel, (int64_t)sizeof(q_header_t));
@@ -1260,6 +1264,20 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   uint32_t size_uncompressed = 0;
   if (hdr.compressed && cd->rx_body_len >= 4)
     memcpy(&size_uncompressed, cd->rx_body, sizeof size_uncompressed);
+  /* Whether the body is a q error frame (type byte 0x80), so that an error
+   * value decoded from a RESPONSE is known to be the peer's own error and not
+   * the decoder's complaint about a malformed body. A compressed body opens
+   * with its 4-byte size and a flag byte whose low bit is clear in any frame
+   * q_decode accepts (no earlier byte to copy from), so its first decoded
+   * byte is the body's sixth. An uncompressed error frame also needs the NUL
+   * that ends its text, else the decoder reports it malformed. A compressed
+   * one is not scanned for it: rare enough to take as the peer's. */
+  int err_frame;
+  if (!hdr.compressed)
+    err_frame = cd->rx_body_len > 1 && cd->rx_body[0] == 0x80 &&
+                memchr(cd->rx_body + 1, 0, (size_t)(cd->rx_body_len - 1));
+  else
+    err_frame = cd->rx_body_len > 5 && cd->rx_body[5] == 0x80;
   free(cd->rx_body);
   cd->rx_body = NULL;
   cd->rx_body_len = 0;
@@ -1272,11 +1290,13 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   /* A RESPONSE belongs to the q_conn_send parked on this connection — it is
    * data, not something to evaluate. */
   if (hdr.msgtype == Q_MSG_RESPONSE) {
-    if (req == NULL)
+    int undecoded = req == NULL;
+    if (undecoded)
       req = ray_error("q client: malformed response", "%s",
                       err[0] ? err : "decode failed");
     if (cd->sync_waiting && !cd->sync_ready) {
       cd->sync_resp = req;
+      cd->sync_local = undecoded || (RAY_IS_ERR(req) && !err_frame);
       cd->sync_ready = 1;
     } else {
       fprintf(stderr, "q: unsolicited response frame dropped\n");
@@ -1660,6 +1680,14 @@ int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags) {
 }
 
 ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
+  return q_conn_send_ex(poll, id, msg, NULL);
+}
+
+ray_t *q_conn_send_ex(ray_poll_t *poll, int64_t id, ray_t *msg, int *local) {
+  /* Every return below is this module's own error except the one that hands
+   * over a deposited RESPONSE, which says for itself. */
+  if (local != NULL)
+    *local = 1;
   ray_selector_t *sel = poll ? ray_poll_get(poll, id) : NULL;
   if (sel == NULL || sel->close_fn != q_on_close || sel->data == NULL ||
       ((q_conn_t *)sel->data)->magic != Q_CONN_MAGIC ||
@@ -1693,6 +1721,7 @@ ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
   uint64_t gen = cd->gen;
   cd->sync_waiting = 1;
   cd->sync_ready = 0;
+  cd->sync_local = 0;
   cd->sync_resp = NULL;
 
   /* The socket's recv timeout is the whole round-trip's budget, as it is on
@@ -1709,9 +1738,13 @@ ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
       return ray_error("io", "q: connection closed");
     if (cd->sync_ready) {
       ray_t *result = cd->sync_resp;
+      int resp_local = cd->sync_local || result == NULL;
       cd->sync_resp = NULL;
       cd->sync_ready = 0;
+      cd->sync_local = 0;
       cd->sync_waiting = 0;
+      if (local != NULL)
+        *local = resp_local;
       return result ? result : ray_error("io", "q: bad response");
     }
     if (rc < 0)

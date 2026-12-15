@@ -179,6 +179,12 @@ int64_t q_serve_at(ray_poll_t *poll, const char *host, int port);  /* one IPv4 a
 int64_t q_conn_attach(ray_poll_t *poll, int fd);
 int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags);
 
+/* Sync round-trip on an attached connection. _ex sets *local (when not NULL)
+ * to 1 for this module's own error (refused or failed exchange), 0 for what
+ * the peer answered, its errors included. See q_server.h. */
+ray_t  *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg);
+ray_t  *q_conn_send_ex(ray_poll_t *poll, int64_t id, ray_t *msg, int *local);
+
 /* Push, hooks (see the Rayfall verbs above). */
 ray_t  *q_conn_post(ray_poll_t *poll, int64_t id, ray_t *msg);  /* async frame; NULL or error */
 int     q_hook_set(int which, ray_t *fn);   /* Q_HOOK_SYNC / _ASYNC / _CLOSE / _OPEN; non-lambda clears */
