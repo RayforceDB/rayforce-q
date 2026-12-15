@@ -63,7 +63,9 @@
  *                  (with EAI_SYSTEM, errno holds the cause)
  *   Q_ERR_TIMEOUT  ETIMEDOUT
  *
- * With several addresses for one host, errno names the last connect failure. */
+ * If all addresses fail, a timeout on any address takes precedence
+ * (Q_ERR_TIMEOUT, ETIMEDOUT). Otherwise errno names the last connect
+ * failure, or the last socket failure if no socket could be opened. */
 #define Q_ERR_SOCKET (-1)    /* could not open/connect the TCP socket    */
 #define Q_ERR_HANDSHAKE (-2) /* socket connected but handshake/auth failed */
 #define Q_ERR_TIMEOUT (-3)   /* connect timed out                        */

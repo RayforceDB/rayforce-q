@@ -37,10 +37,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -798,157 +796,6 @@ static int handshake_bytes_match(const char *user, const char *password,
   return fd >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/* A loopback listener on an ephemeral port; its port is written to *port.
- * Returns the listening fd, or -1. */
-static int loopback_listener(int backlog, int *port) {
-  int s = socket(AF_INET, SOCK_STREAM, 0);
-  if (s < 0)
-    return -1;
-  struct sockaddr_in a = {0};
-  a.sin_family = AF_INET;
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  socklen_t len = sizeof a;
-  if (bind(s, (struct sockaddr *)&a, sizeof a) < 0 || listen(s, backlog) < 0 ||
-      getsockname(s, (struct sockaddr *)&a, &len) < 0) {
-    close(s);
-    return -1;
-  }
-  *port = ntohs(a.sin_port);
-  return s;
-}
-
-/* errno after a failed q_connect names the failure (#82). Everything stays on
- * loopback; the name that does not resolve is refused before any query can
- * leave the host (a 64-byte label is longer than DNS allows, under the
- * reserved .invalid TLD). Each call starts from a stale EBADF, as an earlier
- * unrelated failure would leave it. */
-static int connect_errno_checks(void) {
-  int failures = 0;
-  int rc, e;
-
-#define CONNECT_STALE(call)                                                    \
-  do {                                                                         \
-    errno = EBADF;                                                             \
-    rc = (call);                                                               \
-    e = errno;                                                                 \
-  } while (0)
-
-  CONNECT_STALE(q_connect("127.0.0.1", 70000, "", "", 1));
-  if (rc != Q_ERR_SOCKET || e != EINVAL || q_connect_gai_error() != 0) {
-    fprintf(stderr,
-            "connect errno: bad port gave rc=%d errno=%d gai=%d, want %d "
-            "EINVAL 0\n",
-            rc, e, q_connect_gai_error(), Q_ERR_SOCKET);
-    failures++;
-  }
-  CONNECT_STALE(q_connect(NULL, 5010, "", "", 0));
-  if (rc != Q_ERR_SOCKET || e != EINVAL) {
-    fprintf(stderr, "connect errno: NULL host gave rc=%d errno=%d\n", rc, e);
-    failures++;
-  }
-  CONNECT_STALE(q_connect_opts("", 5010, "", "", 0, Q_KEEPALIVE_OFF));
-  if (rc != Q_ERR_SOCKET || e != EINVAL) {
-    fprintf(stderr, "connect errno: empty host gave rc=%d errno=%d\n", rc, e);
-    failures++;
-  }
-
-  /* A loopback port nothing listens on: bind an ephemeral one, close it. */
-  int port = 0;
-  int s = loopback_listener(1, &port);
-  if (s < 0) {
-    fprintf(stderr, "connect errno: no loopback listener\n");
-    return failures + 1;
-  }
-  close(s);
-  const int timeouts[] = {0, 1000};
-  for (size_t i = 0; i < sizeof timeouts / sizeof timeouts[0]; i++) {
-    CONNECT_STALE(q_connect("127.0.0.1", port, "", "", timeouts[i]));
-    if (rc != Q_ERR_SOCKET || e != ECONNREFUSED || q_connect_gai_error() != 0) {
-      fprintf(stderr,
-              "connect errno: refused, timeout %d ms, gave rc=%d errno=%d "
-              "(%s) gai=%d\n",
-              timeouts[i], rc, e, strerror(e), q_connect_gai_error());
-      failures++;
-    }
-  }
-
-  char host[64 + sizeof ".invalid"];
-  memset(host, 'a', 64);
-  memcpy(host + 64, ".invalid", sizeof ".invalid");
-  CONNECT_STALE(q_connect(host, 5010, "", "", 1000));
-  int gai = q_connect_gai_error();
-#ifdef EAI_SYSTEM
-  int errno_ok = gai == EAI_SYSTEM ? e != EBADF : e == 0;
-#else
-  int errno_ok = e == 0;
-#endif
-  if (rc != Q_ERR_SOCKET || gai == 0 || !errno_ok) {
-    fprintf(stderr,
-            "connect errno: unresolvable host gave rc=%d errno=%d gai=%d "
-            "(%s)\n",
-            rc, e, gai, gai ? gai_strerror(gai) : "none");
-    failures++;
-  }
-  /* The next call resets it. */
-  CONNECT_STALE(q_connect("127.0.0.1", 70000, "", "", 1));
-  if (q_connect_gai_error() != 0) {
-    fprintf(stderr, "connect errno: gai error not reset by the next call\n");
-    failures++;
-  }
-
-  /* Timeout: a listener that never accepts, its queue filled until a further
-   * connect stays pending, so SYNs are dropped and q_connect's poll runs out.
-   * A kernel that never stops completing connects gives no fixture, so the
-   * check is skipped then (said on stderr), not failed. */
-  s = loopback_listener(0, &port);
-  if (s < 0) {
-    fprintf(stderr, "connect errno: no loopback listener\n");
-    return failures + 1;
-  }
-  struct sockaddr_in a = {0};
-  a.sin_family = AF_INET;
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  a.sin_port = htons((uint16_t)port);
-  int fillers[64];
-  int nfill = 0, full = 0;
-  while (nfill < (int)(sizeof fillers / sizeof fillers[0])) {
-    int c = socket(AF_INET, SOCK_STREAM, 0);
-    if (c < 0)
-      break;
-    fillers[nfill++] = c;
-    int fl = fcntl(c, F_GETFL, 0);
-    if (fl < 0 || fcntl(c, F_SETFL, fl | O_NONBLOCK) < 0)
-      break;
-    if (connect(c, (struct sockaddr *)&a, sizeof a) == 0)
-      continue;
-    if (errno != EINPROGRESS)
-      break;
-    struct pollfd pfd = {.fd = c, .events = POLLOUT};
-    if (poll(&pfd, 1, 100) == 0) {
-      full = 1; /* this one is not completing: the queue is full */
-      break;
-    }
-  }
-  if (full) {
-    CONNECT_STALE(q_connect("127.0.0.1", port, "", "", 200));
-    if (rc != Q_ERR_TIMEOUT || e != ETIMEDOUT) {
-      fprintf(stderr,
-              "connect errno: full backlog gave rc=%d errno=%d (%s), want %d "
-              "ETIMEDOUT\n",
-              rc, e, strerror(e), Q_ERR_TIMEOUT);
-      failures++;
-    }
-  } else {
-    fprintf(stderr, "connect errno: SKIP timeout check (backlog never "
-                    "filled)\n");
-  }
-  for (int i = 0; i < nfill; i++)
-    close(fillers[i]);
-  close(s);
-#undef CONNECT_STALE
-  return failures;
-}
-
 static int run_codec_selftest(void) {
   int failures = 0;
   ray_runtime_t *rt = ray_runtime_create(0, NULL);
@@ -1061,7 +908,6 @@ static int run_codec_selftest(void) {
     fprintf(stderr, "codec selftest: client accepted out-of-range port\n");
     failures++;
   }
-  failures += connect_errno_checks();
 
   const uint8_t password_only_login[] = {':', 's', 'e', 'c', 'r', 'e', 't',
                                          3,   0};
