@@ -117,6 +117,9 @@ echo "running read-only allow-list selftest..."
 echo "running connection identity selftest..."
 "$DRIVER" --conn-identity-selftest
 
+echo "running connection generation selftest..."
+"$DRIVER" --conn-gen-selftest
+
 # Whether the core has the APIs Q_HAVE_RESTRICT_FRAMES stands for, which no
 # macro marks: the driver fails these selftests when it does and the guard is 0.
 CORE_ISOLATES=0

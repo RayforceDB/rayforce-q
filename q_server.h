@@ -149,6 +149,22 @@ ray_t *q_conn_post(ray_poll_t *poll, int64_t id, ray_t *msg);
 /* Check whether `id` identifies an open Q connection owned by this module. */
 int q_conn_is_handle(ray_poll_t *poll, int64_t id);
 
+/* The generation of the open q connection in slot `id`, inbound or attached,
+ * or 0 when q_conn_is_handle(poll, id) is false: a NULL poll, a free slot,
+ * the listener's id, another module's selector, a connection being torn down.
+ *
+ * A selector id is a slot the poll gives to the next connection once this one
+ * closes, and that connection may get the old one's address from malloc too.
+ * The generation is not reused: each q connection takes the next value of a
+ * process-wide counter when it is created (from 1, so never 0). A binding
+ * that keeps a handle reads its generation once, right after q_conn_attach
+ * (for an inbound one, in the OPEN hook, with q_conn_current), and before each
+ * q_conn_send, q_conn_post or q_conn_close checks that q_conn_gen still
+ * returns it. Any other value means its connection is gone and `id` is free
+ * or names an unrelated one. Call it on the poll's thread, as the calls it
+ * guards; a cheap lookup, no allocation, no error object. */
+uint64_t q_conn_gen(ray_poll_t *poll, int64_t id);
+
 /* A table, one row per open established inbound connection (a connection
  * whose handshake has not finished, an attached outbound one and one being
  * torn down are not listed): `handle` (the id q_conn_current gives for it),

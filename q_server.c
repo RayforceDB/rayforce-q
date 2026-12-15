@@ -136,7 +136,8 @@ typedef struct {
 /* A selector id is a slot the poll hands to the next connection, and a freed
  * q_conn_t's address can come back from malloc, so neither says that the
  * connection a handler started on is still the one in the slot. Every
- * connection takes a generation from this counter when it is created. */
+ * connection takes a generation from this counter when it is created;
+ * q_conn_gen hands it to embedders, which read 0 as "not a connection". */
 static uint64_t q_conn_gen_next = 1;
 
 /* Per-connection rx state. `hdr` carries the current frame's header between
@@ -1845,6 +1846,12 @@ int q_conn_is_handle(ray_poll_t *poll, int64_t id) {
   return sel != NULL && sel->close_fn == q_on_close && sel->data != NULL &&
          ((q_conn_t *)sel->data)->magic == Q_CONN_MAGIC &&
          !((q_conn_t *)sel->data)->closing;
+}
+
+uint64_t q_conn_gen(ray_poll_t *poll, int64_t id) {
+  if (!q_conn_is_handle(poll, id))
+    return 0;
+  return ((const q_conn_t *)ray_poll_get(poll, id)->data)->gen;
 }
 
 void q_conn_close(ray_poll_t *poll, int64_t id) {

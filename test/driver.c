@@ -2557,6 +2557,97 @@ static int run_conn_identity_selftest(void) {
   return failures ? 1 : 0;
 }
 
+static int conn_gen_check(int ok, const char *what) {
+  if (!ok)
+    fprintf(stderr, "conn gen selftest: %s\n", what);
+  return ok ? 0 : 1;
+}
+
+/* q_conn_gen tells a handle's connection from the next one the poll puts in
+ * the same slot: nonzero and distinct while each is open, 0 once it is gone
+ * (closed by the embedder or by the peer), 0 for anything that is not a q
+ * connection, and the same for an inbound connection as for an attached one. */
+static int run_conn_gen_selftest(void) {
+  int failures = 0;
+  signal(SIGPIPE, SIG_IGN);
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  if (rt == NULL)
+    return 1;
+  q_env_register();
+  ray_poll_t *poll = ray_poll_create();
+  if (poll == NULL)
+    return 1;
+  ray_runtime_set_poll(poll);
+
+  failures += conn_gen_check(q_conn_gen(NULL, 0) == 0, "NULL poll gave a gen");
+  failures += conn_gen_check(q_conn_gen(poll, -1) == 0, "id -1 gave a gen");
+  failures += conn_gen_check(q_conn_gen(poll, INT64_MAX) == 0,
+                             "an id past the table gave a gen");
+
+  /* 1. attached, closed by the embedder, slot reused */
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+    return 1;
+  int64_t a = q_conn_attach(poll, sv[0]);
+  uint64_t ga = q_conn_gen(poll, a);
+  failures += conn_gen_check(a >= 0 && ga != 0,
+                             "an attached connection has no gen");
+  failures += conn_gen_check(q_conn_gen(poll, a) == ga, "the gen changed");
+  q_conn_close(poll, a);
+  close(sv[1]);
+  failures += conn_gen_check(q_conn_gen(poll, a) == 0,
+                             "a closed connection kept its gen");
+
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+    return 1;
+  int64_t b = q_conn_attach(poll, sv[0]);
+  uint64_t gb = q_conn_gen(poll, b);
+  failures += conn_gen_check(b == a,
+                             "the next connection did not reuse the slot");
+  failures += conn_gen_check(gb != 0 && gb != ga && gb > ga,
+                             "the slot's next occupant has the old gen");
+
+  /* 2. closed by the peer: the poll frees the slot, the gen reads 0 */
+  close(sv[1]);
+  for (int i = 0; i < 50 && q_conn_gen(poll, b) != 0; i++)
+    ray_poll_run_for(poll, 10);
+  failures += conn_gen_check(q_conn_gen(poll, b) == 0,
+                             "a connection the peer closed kept its gen");
+
+  /* 3. inbound: the listener's id has none, an accepted connection has one,
+   * the same one its OPEN hook sees */
+  int port = free_tcp_port();
+  int64_t lid = q_serve(poll, port);
+  failures += conn_gen_check(lid >= 0, "cannot listen");
+  failures += conn_gen_check(q_conn_gen(poll, lid) == 0,
+                             "the listener has a gen");
+  eval_setup("(set ih -1)", NULL);
+  eval_setup("(.q.on 'open (fn [h] (set ih h)))", NULL);
+  const uint8_t login[] = {'u', 3, 0};
+  uint8_t buf[64];
+  int c = tcp_connect_local(port);
+  if (c < 0 || send(c, login, sizeof login, 0) != (ssize_t)sizeof login)
+    failures++;
+  pump_poll(poll, 100);
+  drain_now(c, buf, sizeof buf);
+  int64_t ih = eval_i64("ih");
+  uint64_t gi = q_conn_gen(poll, ih);
+  failures += conn_gen_check(ih >= 0 && gi != 0 && gi > gb,
+                             "an inbound connection has no fresh gen");
+  close(c);
+  for (int i = 0; i < 50 && q_conn_gen(poll, ih) != 0; i++)
+    ray_poll_run_for(poll, 10);
+  failures += conn_gen_check(q_conn_gen(poll, ih) == 0,
+                             "a closed inbound connection kept its gen");
+  q_hook_set(Q_HOOK_OPEN, NULL);
+
+  ray_poll_destroy(poll);
+  ray_runtime_set_poll(NULL);
+  ray_runtime_destroy(rt);
+  printf("conn gen selftest: %s\n", failures ? "FAIL" : "ok");
+  return failures ? 1 : 0;
+}
+
 /* ---- a restricted request inside a frame the embedder has open ----------- */
 
 /* (`fn;arg), taking over the caller's reference to `arg`. */
@@ -3635,6 +3726,8 @@ int main(int argc, char **argv) {
   }
   if (argc >= 2 && strcmp(argv[1], "--partial-send-selftest") == 0)
     return run_partial_send_selftest();
+  if (argc >= 2 && strcmp(argv[1], "--conn-gen-selftest") == 0)
+    return run_conn_gen_selftest();
   if (argc >= 2 && strcmp(argv[1], "--conn-identity-selftest") == 0)
     return run_conn_identity_selftest();
   /* argv[2]: 1 when the core declares ray_env_isolate_begin, else 0 */
