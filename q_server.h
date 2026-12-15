@@ -155,8 +155,9 @@ int q_conn_is_handle(ray_poll_t *poll, int64_t id);
  *
  * A selector id is a slot the poll gives to the next connection once this one
  * closes, and that connection may get the old one's address from malloc too.
- * The generation is not reused: each q connection takes the next value of a
- * process-wide counter when it is created (from 1, so never 0). A binding
+ * The process-wide counter starts at 1. Until the 64-bit counter wraps,
+ * generations are nonzero and distinct. Reject zero and do not rely on
+ * uniqueness across wrap. A binding
  * that keeps a handle reads its generation once, right after q_conn_attach
  * (for an inbound one, in the OPEN hook, with q_conn_current), and before each
  * q_conn_send, q_conn_post or q_conn_close checks that q_conn_gen still
