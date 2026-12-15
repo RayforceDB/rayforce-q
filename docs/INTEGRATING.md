@@ -107,6 +107,40 @@ int64_t id = q_conn_attach_opts(poll, fd, Q_CONN_TRUSTED);  /* -1: fd still your
 bits return -1 before the fd is touched. In Rayfall this is `.q.connect`'s
 trailing `'trusted`; see the README, "Restricted connections".
 
+The id names a poll slot, not a connection. Once a connection closes (your
+`q_conn_close`, the peer hanging up, a `q_conn_send` timeout, a handler's
+`.q.close`), the poll gives the slot to the next connection, and its state can
+even sit at the old address. A binding that keeps an id, to send, post or
+close later, keeps its generation with it:
+
+```c
+uint64_t q_conn_gen(ray_poll_t *poll, int64_t id);  /* 0: no usable generation */
+
+int64_t id = q_conn_attach(poll, fd);
+if (id < 0) return;  /* attachment failed */
+uint64_t gen = q_conn_gen(poll, id);  /* read once, store with id */
+if (gen == 0) { q_conn_close(poll, id); return; }  /* do not save this handle */
+/* ... later, on the poll's thread ... */
+if (q_conn_gen(poll, id) != gen)
+  /* yours is gone: report "closed", do not touch id */;
+else
+  r = q_conn_post(poll, id, msg);
+```
+
+Every q connection, inbound or attached, takes a fresh generation when it is
+created. The process counter starts at 1. This assumes the 64-bit counter
+does not wrap: on wrap it reaches zero and can then repeat earlier values.
+Treat zero as unusable. Before wrap, zero means
+"not an open q connection" (also a NULL poll, the listener's id, a free slot
+or one being torn down). For an inbound connection, read it in the OPEN hook
+from `q_conn_current()`; it is taken when the connection is accepted, but
+`q_conn_post` refuses the connection until the handshake finishes, so the
+OPEN hook is the first place a binding sees its id. Nothing runs on the poll
+between your check and the call that follows it, and `q_conn_send` checks the
+generation itself across the handlers it dispatches while it waits, so the
+getter is all a binding needs. The existing calls are unchanged: without the
+check they act on whatever connection is in the slot.
+
 Your glue does two jobs:
 
 1. **Convert** your binding's native values to/from `ray_t` (host/port/creds in;
