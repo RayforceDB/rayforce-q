@@ -23,6 +23,14 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   fd, flags)` takes `Q_CONN_TRUSTED`. `q_conn_attach(poll, fd)` is
   `q_conn_attach_opts(poll, fd, 0)`, and unknown flag bits return -1 with the
   fd untouched.
+- **`q_serve_at` takes port 0, and `q_serve_port` reads the bound port back**
+  (#80, in part). With `Q_HAVE_LISTENER_PORT` (a core with #2646; set by
+  default when it defines `RAY_POLL_LISTENER_AUTH_API`, define it 1 yourself
+  for v3.6.0) port 0 asks the kernel for a free port; on an older core it is
+  refused as before. `q_serve_port(poll, id)` gives a q listener's port, or -1
+  for an id that is not one (closed included), on every core. Per-listener
+  password and role are not supported yet: every q listener still uses the
+  poll's, and the core refuses `ray_poll_listener_auth_set` for a q listener.
 
 ### Notes
 
