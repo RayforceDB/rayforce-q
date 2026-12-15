@@ -44,7 +44,10 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   and unlike native IPC it does not forward a Ctrl-C to that peer. Ctrl-C
   also cannot interrupt a q request dispatched while the send waits: the
   cancel stays pending until the send returns. `ray_cancel_request()` still
-  stops such a request.
+  stops such a request. The request-cancel selftest also has regression tests
+  for a nested request that errors after its own cancel: the error is still
+  returned, the outer request's cancel is left as it was, and the next request
+  runs. These are tests only; no runtime change.
 
 ### Notes
 
