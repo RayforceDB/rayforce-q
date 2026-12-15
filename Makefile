@@ -34,8 +34,10 @@ CC ?= cc
 CFLAGS  = -std=c17 -O2 -fPIC -I$(ROOT) -I$(CORE)/include -I$(CORE)/src \
           -Wno-unused-function
 ifeq ($(UNAME_S),Linux)
+  DEAD_STRIP = -Wl,--gc-sections
   LIBS = -lm -lpthread
 else
+  DEAD_STRIP = -Wl,-dead_strip
   LIBS = -lm
 endif
 
@@ -43,7 +45,7 @@ endif
 # (q_server.c), and the shipped `.q.*` verb glue (embed/rayforce_q.c)
 DRIVER_SRCS = q.c q_server.c embed/rayforce_q.c test/driver.c
 
-FMT_SRCS = q.c q.h q_server.c q_server.h embed/rayforce_q.c test/driver.c
+FMT_SRCS = q.c q.h q_server.c q_server.h embed/rayforce_q.c test/driver.c test/connect_errno.c
 
 pull_core:
 	@rm -rf $(CORE)
@@ -71,7 +73,16 @@ check-core-ref:
 
 .PHONY: check-core-ref
 
+# Discard the unused codec so this test only needs core headers.
+.PHONY: check-connect
+check-connect:
+	@mkdir -p test/tmp
+	@$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $(DEAD_STRIP) \
+		-o test/tmp/connect_errno test/connect_errno.c
+	@./test/tmp/connect_errno
+
 test: pull_core
+	@$(MAKE) check-connect
 	@echo "🔨 Building librayforce.a..."
 	@$(MAKE) -C $(CORE) lib
 	@echo "🔧 Building test/driver (client + --serve)..."
@@ -83,6 +94,7 @@ test: pull_core
 recheck:
 	@test -f $(CORE)/librayforce.a || { echo "no core build — run 'make test' first" >&2; exit 1; }
 	@test ! -d $(CORE)/src/q || { echo "core was used by 'make rayforce' — run 'make clean && make test'" >&2; exit 1; }
+	@$(MAKE) check-connect
 	@$(CC) $(CFLAGS) -o test/driver $(DRIVER_SRCS) $(CORE)/librayforce.a $(LIBS)
 	@CORE_SRC=$(CORE)/src ./test/run.sh ./test/driver test/rfl
 
