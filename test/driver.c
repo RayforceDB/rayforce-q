@@ -2907,6 +2907,10 @@ static bool cancel_bit_pending(void) {
   return pending;
 }
 
+static int exchange_with_peer(ray_poll_t *poll, uint8_t *msg, int64_t len,
+                              int outer, bool *outer_cancelled, char *err,
+                              size_t cap);
+
 /* A peer that sends `req` as a frame of `msgtype` (the identity RESPONSE
  * behind it), dispatched from a C round-trip on the attached connection.
  * outer: 0 runs the round-trip outside any request; 1 inside an outer
@@ -2922,6 +2926,14 @@ static int cancel_exchange(ray_poll_t *poll, uint8_t msgtype, ray_t *req,
   uint8_t *msg = peer_frame(msgtype, req, &len);
   if (msg == NULL)
     return 1;
+  return exchange_with_peer(poll, msg, len, outer, outer_cancelled, err, cap);
+}
+
+/* The exchange cancel_exchange runs, for a peer whose bytes are `msg` (`len`
+ * of them, freed here). */
+static int exchange_with_peer(ray_poll_t *poll, uint8_t *msg, int64_t len,
+                              int outer, bool *outer_cancelled, char *err,
+                              size_t cap) {
   int sv[2], report[2];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
     free(msg);
@@ -2972,6 +2984,78 @@ static int cancel_exchange(ray_poll_t *poll, uint8_t msgtype, ray_t *req,
     snprintf(err, cap, "%s", e ? e : "");
   }
   return failed;
+}
+
+/* A peer that sends `req` as a SYNC request and then answers the sync send
+ * the connection is waiting on. The request arrives while that send waits,
+ * so the pump dispatches it from inside the wait. `err` is as for
+ * cancel_exchange. */
+static int request_during_send(ray_poll_t *poll, ray_t *req, char *err,
+                               size_t cap) {
+  snprintf(err, cap, "%s", "cannot set up the peer");
+  int64_t len_req = 0, len_reply = 0;
+  uint8_t *first = peer_frame(1, req, &len_req);
+  uint8_t *reply = peer_frame(2, ray_i64(0), &len_reply);
+  uint8_t *both = NULL;
+  if (first && reply) {
+    both = malloc((size_t)(len_req + len_reply));
+    if (both) {
+      memcpy(both, first, (size_t)len_req);
+      memcpy(both + len_req, reply, (size_t)len_reply);
+    }
+  }
+  free(first);
+  free(reply);
+  if (both == NULL)
+    return 1;
+  bool unused = false;
+  return exchange_with_peer(poll, both, len_req + len_reply, 0, &unused, err,
+                            cap);
+}
+
+/* A peer that sends `req` as a SYNC request while no sync send of ours
+ * waits: the poll itself dispatches it. The peer's bytes are already queued,
+ * so a few poll rounds read and answer them. `err` is as for cancel_exchange. */
+static int request_without_send(ray_poll_t *poll, ray_t *req, char *err,
+                                size_t cap) {
+  snprintf(err, cap, "%s", "cannot set up the peer");
+  int64_t len = 0;
+  uint8_t *msg = peer_frame(1, req, &len);
+  if (msg == NULL)
+    return 1;
+  int sv[2], report[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+    free(msg);
+    return 1;
+  }
+  if (pipe(report) < 0) {
+    close(sv[0]);
+    close(sv[1]);
+    free(msg);
+    return 1;
+  }
+  pid_t peer = reporting_peer(sv, msg, len, report[1]);
+  free(msg);
+  close(report[1]);
+  int64_t id = q_conn_attach(poll, sv[0]);
+  if (id < 0) {
+    close(sv[0]);
+  } else {
+    for (int round = 0; round < 20; round++)
+      ray_poll_run_for(poll, 10);
+    q_conn_close(poll, id);
+  }
+  if (peer > 0)
+    waitpid(peer, NULL, 0);
+  uint8_t seen[1024];
+  ssize_t got = 0, n;
+  while (got < (ssize_t)sizeof seen &&
+         (n = read(report[0], seen + got, sizeof seen - (size_t)got)) > 0)
+    got += n;
+  close(report[0]);
+  const char *e = id >= 0 ? first_error_response(seen, got) : NULL;
+  snprintf(err, cap, "%s", e ? e : "");
+  return id < 0 ? 1 : 0;
 }
 
 /* Nothing of a request's cancel is left once it returned. */
@@ -3144,6 +3228,47 @@ static int run_request_cancel_selftest(void) {
     failures++;
   }
   failures += cancel_state_clear("an outer request's end");
+
+  /* no sync send waits: a process cancel raised before the request is
+   * cleared by its begin, as on native, and the request runs to its end */
+  eval_setup("(set after 0)%s", "");
+  ray_request_interrupt();
+  failures += request_without_send(poll, ray_str("(set after (+ 1 2))", 19),
+                                   err, sizeof err);
+  bool stale_pending = ray_interrupted();
+  ray_clear_interrupt();
+  if (err[0] || eval_i64("after") != 3) {
+    fprintf(stderr, "request cancel selftest: a process cancel raised before "
+                    "a request stopped it (%s)\n", err[0] ? err : "no error");
+    failures++;
+  }
+  if (stale_pending) {
+    fprintf(stderr, "request cancel selftest: a request left a process cancel "
+                    "it was not waiting for pending\n");
+    failures++;
+  }
+  failures += cancel_state_clear("a request after a process cancel");
+
+  /* a sync send waits for its reply as a native one does: a request the pump
+   * dispatches meanwhile runs to its end, and a process cancel raised before
+   * the wait is still pending after it, not cleared by that request's begin */
+  eval_setup("(set after 0)%s", "");
+  ray_request_interrupt();
+  failures += request_during_send(poll, ray_str("(set after (+ 1 2))", 19), err,
+                                  sizeof err);
+  bool still_pending = ray_interrupted();
+  ray_clear_interrupt();
+  if (err[0] || eval_i64("after") != 3) {
+    fprintf(stderr, "request cancel selftest: a request dispatched during a "
+                    "sync send did not run (%s)\n", err[0] ? err : "no error");
+    failures++;
+  }
+  if (!still_pending) {
+    fprintf(stderr, "request cancel selftest: a request dispatched during a "
+                    "sync send cleared the process cancel\n");
+    failures++;
+  }
+  failures += cancel_state_clear("a request dispatched during a sync send");
 
   /* a request refused before evaluation is answered as before */
   ray_poll_set_restricted(poll, true);

@@ -58,7 +58,9 @@ against. Its requirements:
   request nested in another request leaves that request's cancel as it was. A
   cancel pending before the request does not stop it, and is still pending
   after it. As for a native request, begin also clears a pending process
-  cancel (`ray_request_interrupt`, Ctrl-C) unless a sync send is waiting.
+  cancel (`ray_request_interrupt`, Ctrl-C) unless a sync send is waiting. A
+  `q_conn_send` counts as one while it waits, as native `sync_send` does, so a
+  request the wait dispatches does not clear that cancel.
   The journal write and the refusal of source text on a restricted
   connection stay outside the scope. With 0, q requests run outside it, as
   before. `make test` fails the request-cancel selftest when the core's

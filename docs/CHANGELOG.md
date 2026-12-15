@@ -34,12 +34,13 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   of being ignored and left pending for later requests, and a q request
   nested in a native one no longer cancels, or drops the cancel of, that
   request. As on native, a process cancel pending when a q request starts is
-  cleared unless a sync send waits. Guarded by the new
-  `Q_HAVE_REQUEST_CANCEL` (see `docs/INTEGRATING.md`): a core without the
-  scope API (older than v3.5.0) builds and behaves as before. Not yet
-  covered: the request kind and a hung-up client (`ray_ipc_request_kind` /
-  `ray_ipc_request_peer_gone`) are still native-only, and a `.q.send` waiting
-  on its peer does not stop on a cancel.
+  cleared unless a sync send waits, and a `.q.send` waiting on its peer counts
+  as one, so a request it dispatches leaves that cancel for the sender.
+  Guarded by the new `Q_HAVE_REQUEST_CANCEL` (see `docs/INTEGRATING.md`): a
+  core without the scope API (older than v3.5.0) builds and behaves as
+  before. Not yet covered: the request kind and a hung-up client
+  (`ray_ipc_request_kind` / `ray_ipc_request_peer_gone`) are still
+  native-only, and a `.q.send` waiting on its peer does not stop on a cancel.
 
 ### Notes
 
