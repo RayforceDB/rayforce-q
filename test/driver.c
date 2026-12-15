@@ -3092,6 +3092,7 @@ static int cancelled_sync(ray_poll_t *poll, ray_t *req, const char *what) {
 
 #define CANCELS_ITSELF                                                         \
   "(do (.qtest.cancel_self) (.time.sleep 300) (set reached 1) 0)"
+#define CANCELS_THEN_ERRORS "(do (.qtest.cancel_self) (+ 1 'a))"
 
 /* Every inbound q request evaluates inside the core's request-cancel scope,
  * as a native request does: a ray_cancel_request() raised meanwhile stops
@@ -3228,6 +3229,58 @@ static int run_request_cancel_selftest(void) {
     failures++;
   }
   failures += cancel_state_clear("an outer request's end");
+
+  /* nested, and it errors after its own cancel: the error answer leaves the
+   * outer request's cancel as it was (pending when the outer one was
+   * cancelled, clear when it was not), and a clean request after it runs */
+  eval_setup("(set after 0)%s", "");
+  outer_cancelled = false;
+  failures += cancel_exchange(poll, 1,
+                              ray_str(CANCELS_THEN_ERRORS,
+                                      strlen(CANCELS_THEN_ERRORS)),
+                              1, &outer_cancelled, err, sizeof err);
+  if (!err[0]) {
+    fprintf(stderr, "request cancel selftest: a nested request that errored "
+                    "after its cancel was not answered an error\n");
+    failures++;
+  }
+  if (outer_cancelled) {
+    fprintf(stderr, "request cancel selftest: a nested error-return left its "
+                    "cancel pending in the outer request\n");
+    failures++;
+  }
+  failures += cancel_state_clear("a nested request's error-return");
+
+  eval_setup("(set after 0)%s", "");
+  outer_cancelled = false;
+  failures += cancel_exchange(poll, 1,
+                              ray_str(CANCELS_THEN_ERRORS,
+                                      strlen(CANCELS_THEN_ERRORS)),
+                              2, &outer_cancelled, err, sizeof err);
+  if (!err[0]) {
+    fprintf(stderr, "request cancel selftest: a nested request that errored "
+                    "inside a cancelled outer request was not answered an "
+                    "error\n");
+    failures++;
+  }
+  if (!outer_cancelled) {
+    fprintf(stderr, "request cancel selftest: a nested error-return dropped "
+                    "the outer request's cancel\n");
+    failures++;
+  }
+  failures += cancel_state_clear("a nested error-return in a cancelled outer");
+
+  eval_setup("(set after 0)%s", "");
+  outer_cancelled = false;
+  failures += cancel_exchange(poll, 1, ray_str("(set after (+ 1 2))", 19), 0,
+                              &outer_cancelled, err, sizeof err);
+  if (err[0] || eval_i64("after") != 3) {
+    fprintf(stderr, "request cancel selftest: the request after a nested "
+                    "error-return did not run (%s)\n",
+            err[0] ? err : "no error");
+    failures++;
+  }
+  failures += cancel_state_clear("the request after a nested error-return");
 
   /* no sync send waits: a process cancel raised before the request is
    * cleared by its begin, as on native, and the request runs to its end */
