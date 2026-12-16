@@ -2151,6 +2151,33 @@ static int send_origin_case(ray_poll_t *poll, const char *what,
   return failures;
 }
 
+/* Whether the frame `m` is in the form its case asked for: its header says
+ * compressed when `compress` is set, and a compressed body opens with the
+ * uncompressed size q_compress wrote (the body plus the header). Returns 1
+ * when it is not, so a case cannot pass on a frame never compressed. */
+static int check_frame_form(const uint8_t *m, int64_t body_len, int compress,
+                            const char *what) {
+  test_q_header_t h;
+  uint32_t size = 0;
+  memcpy(&h, m, sizeof h);
+  if (h.compressed != (compress ? 1 : 0)) {
+    fprintf(stderr,
+            "send origin selftest: %s: header compressed=%d, want %d\n", what,
+            h.compressed, compress ? 1 : 0);
+    return 1;
+  }
+  if (compress) {
+    memcpy(&size, m + sizeof h, sizeof size);
+    if (size != (uint32_t)(body_len + (int64_t)sizeof h)) {
+      fprintf(stderr,
+              "send origin selftest: %s: compressed size %u, want %lld\n",
+              what, (unsigned)size, (long long)(body_len + sizeof h));
+      return 1;
+    }
+  }
+  return 0;
+}
+
 /* --send-origin-selftest: q_conn_send_ex tells the peer's answer, an error
  * included, from this module's own errors, whatever the error's code. The
  * peers are forked fakes on a socketpair writing synthetic frames. */
@@ -2183,21 +2210,52 @@ static int run_send_origin_selftest(void) {
       char what[64];
       snprintf(what, sizeof what, "peer '%s%s", peer_codes[i],
                compress ? ", compressed" : "");
-      failures += m ? send_origin_case(poll, what, m, len, 0, 1,
-                                       peer_codes[i], 0, 1)
-                    : 1;
+      if (m == NULL) {
+        failures++;
+        continue;
+      }
+      failures += check_frame_form(m, (int64_t)n + 2, compress, what);
+      failures += send_origin_case(poll, what, m, len, 0, 1, peer_codes[i], 0,
+                                   1);
       free(m);
     }
   }
 
-  /* an error frame whose text never ends does not decode: local */
+  /* An error frame with no terminating NUL does not decode, plain or
+   * compressed: local. A compressed frame's text is not scanned for the NUL,
+   * so the decoder's refusal is what makes it local.
+   *
+   * A frame that is only the error type byte: plain, it does not decode and is
+   * local; compressed, the decoder reads it as a malformed error frame, and
+   * the classification takes the type byte, so it is the peer's answer. */
   static const uint8_t unterminated[] = {0x80, 'i', 'o'};
-  m = test_message(2, unterminated, sizeof unterminated, 0, NULL,
-                   0, &len);
-  failures += m ? send_origin_case(poll, "unterminated error frame", m, len, 0,
-                                   1, NULL, 1, 1)
-                : 1;
-  free(m);
+  static const uint8_t type_only[] = {0x80};
+  for (int compress = 0; compress < 2; compress++) {
+    char what[80];
+    snprintf(what, sizeof what, "unterminated error frame%s",
+             compress ? ", compressed" : "");
+    m = test_message(2, unterminated, sizeof unterminated, compress, NULL, 0,
+                     &len);
+    if (m == NULL) {
+      failures++;
+    } else {
+      failures += check_frame_form(m, sizeof unterminated, compress, what);
+      failures += send_origin_case(poll, what, m, len, 0, 1, NULL, 1, 1);
+    }
+    free(m);
+
+    snprintf(what, sizeof what, "type-only error frame%s",
+             compress ? ", compressed" : "");
+    m = test_message(2, type_only, sizeof type_only, compress, NULL, 0, &len);
+    if (m == NULL) {
+      failures++;
+    } else {
+      failures += check_frame_form(m, sizeof type_only, compress, what);
+      failures += send_origin_case(poll, what, m, len, 0, 1, NULL,
+                                   compress ? 0 : 1, 1);
+    }
+    free(m);
+  }
 
   /* a long vector that claims 5 items and carries none: local */
   static const uint8_t short_vec[] = {7, 0, 5, 0, 0, 0};
