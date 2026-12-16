@@ -3093,6 +3093,7 @@ static int cancelled_sync(ray_poll_t *poll, ray_t *req, const char *what) {
 #define CANCELS_ITSELF                                                         \
   "(do (.qtest.cancel_self) (.time.sleep 300) (set reached 1) 0)"
 #define CANCELS_THEN_ERRORS "(do (.qtest.cancel_self) (+ 1 'a))"
+#define TYPE_ERRORS "(+ 1 'a)"
 
 /* Every inbound q request evaluates inside the core's request-cancel scope,
  * as a native request does: a ray_cancel_request() raised meanwhile stops
@@ -3239,9 +3240,10 @@ static int run_request_cancel_selftest(void) {
                               ray_str(CANCELS_THEN_ERRORS,
                                       strlen(CANCELS_THEN_ERRORS)),
                               1, &outer_cancelled, err, sizeof err);
-  if (!err[0]) {
-    fprintf(stderr, "request cancel selftest: a nested request that errored "
-                    "after its cancel was not answered an error\n");
+  if (strstr(err, "cancel") == NULL && strstr(err, "interrupted") == NULL) {
+    fprintf(stderr, "request cancel selftest: a nested request that cancelled "
+                    "then errored was not answered cancel (%s)\n",
+            err[0] ? err : "no error");
     failures++;
   }
   if (outer_cancelled) {
@@ -3257,10 +3259,10 @@ static int run_request_cancel_selftest(void) {
                               ray_str(CANCELS_THEN_ERRORS,
                                       strlen(CANCELS_THEN_ERRORS)),
                               2, &outer_cancelled, err, sizeof err);
-  if (!err[0]) {
-    fprintf(stderr, "request cancel selftest: a nested request that errored "
-                    "inside a cancelled outer request was not answered an "
-                    "error\n");
+  if (strstr(err, "cancel") == NULL && strstr(err, "interrupted") == NULL) {
+    fprintf(stderr, "request cancel selftest: a nested request that cancelled "
+                    "then errored inside a cancelled outer request was not "
+                    "answered cancel (%s)\n", err[0] ? err : "no error");
     failures++;
   }
   if (!outer_cancelled) {
@@ -3281,6 +3283,42 @@ static int run_request_cancel_selftest(void) {
     failures++;
   }
   failures += cancel_state_clear("the request after a nested error-return");
+
+  /* a type error with no cancel at all is answered its own error, not a
+   * cancel, in either outer state: the outer request's cancel is left as it
+   * was, and a clean request after it runs */
+  for (int state = 1; state <= 2; state++) {
+    eval_setup("(set after 0)%s", "");
+    outer_cancelled = false;
+    failures += cancel_exchange(poll, 1,
+                                ray_str(TYPE_ERRORS, strlen(TYPE_ERRORS)),
+                                state, &outer_cancelled, err, sizeof err);
+    if (strncmp(err, "type:", 5) != 0 || strstr(err, "cancel") != NULL) {
+      fprintf(stderr, "request cancel selftest: a type error with no cancel "
+                      "(outer %d) was not answered its type error (%s)\n",
+              state, err[0] ? err : "no error");
+      failures++;
+    }
+    if (outer_cancelled != (state == 2)) {
+      fprintf(stderr, "request cancel selftest: a type error (outer %d) left "
+                      "the outer request's cancel %s\n", state,
+              outer_cancelled ? "pending" : "clear");
+      failures++;
+    }
+    failures += cancel_state_clear("a type error with no cancel");
+
+    eval_setup("(set after 0)%s", "");
+    outer_cancelled = false;
+    failures += cancel_exchange(poll, 1, ray_str("(set after (+ 1 2))", 19),
+                                state, &outer_cancelled, err, sizeof err);
+    if (err[0] || eval_i64("after") != 3) {
+      fprintf(stderr, "request cancel selftest: the request after a type error "
+                      "(outer %d) did not run (%s)\n", state,
+              err[0] ? err : "no error");
+      failures++;
+    }
+    failures += cancel_state_clear("the request after a type error");
+  }
 
   /* no sync send waits: a process cancel raised before the request is
    * cleared by its begin, as on native, and the request runs to its end */
@@ -3322,6 +3360,40 @@ static int run_request_cancel_selftest(void) {
     failures++;
   }
   failures += cancel_state_clear("a request dispatched during a sync send");
+
+  /* a sync send to an unknown handle fails at once, and the waiter it counted
+   * is put back: a process cancel raised after it is not the send's to keep,
+   * so a request after it still runs to its end and the cancel is cleared by
+   * that request's begin */
+  eval_setup("(set after 0)%s", "");
+  {
+    ray_t *ask = ray_str("::", 2);
+    ray_t *r = q_conn_send(poll, 987654, ask);
+    ray_release(ask);
+    if (r == NULL || !RAY_IS_ERR(r)) {
+      fprintf(stderr, "request cancel selftest: a sync send to an unknown "
+                      "handle was not refused\n");
+      failures++;
+    }
+    release_any(r);
+  }
+  ray_request_interrupt();
+  failures += request_without_send(poll, ray_str("(set after (+ 1 2))", 19),
+                                   err, sizeof err);
+  bool unknown_pending = ray_interrupted();
+  ray_clear_interrupt();
+  if (err[0] || eval_i64("after") != 3) {
+    fprintf(stderr, "request cancel selftest: a request after a failed sync "
+                    "send to an unknown handle did not run (%s)\n",
+            err[0] ? err : "no error");
+    failures++;
+  }
+  if (unknown_pending) {
+    fprintf(stderr, "request cancel selftest: a failed sync send to an unknown "
+                    "handle left its waiter counted\n");
+    failures++;
+  }
+  failures += cancel_state_clear("a request after a failed sync send");
 
   /* a request refused before evaluation is answered as before */
   ray_poll_set_restricted(poll, true);
