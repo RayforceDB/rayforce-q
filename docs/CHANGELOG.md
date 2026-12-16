@@ -23,6 +23,15 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   fd, flags)` takes `Q_CONN_TRUSTED`. `q_conn_attach(poll, fd)` is
   `q_conn_attach_opts(poll, fd, 0)`, and unknown flag bits return -1 with the
   fd untouched.
+- **Tests: the request-cancel selftest covers failed-send waiter balance and
+  separates cancel from type-error controls.** Test driver only
+  (`test/driver.c`), no runtime change. A sync send to an unknown handle is
+  refused at once and releases its waiter, so a process cancel raised before
+  the next request is cleared by that request's begin. The nested
+  cancel-then-error controls now require an answer naming `cancel` or
+  `interrupted`, where any error passed. A plain type error with no cancel
+  must be answered `type:` without `cancel`, with and without an enclosing
+  cancel, and leaves that enclosing cancel as it was.
 
 ### Changed
 
