@@ -105,6 +105,9 @@ echo "running codec selftest..."
 echo "running exchange selftest..."
 "$DRIVER" --exchange-selftest
 
+echo "running send origin selftest..."
+"$DRIVER" --send-origin-selftest
+
 echo "running journal bound selftest..."
 "$DRIVER" --journal-bound-selftest
 
