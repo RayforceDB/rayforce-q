@@ -249,6 +249,12 @@ connection a `q_serve` listener accepted is held to 256 MiB per frame body,
 on the wire and decompressed. Messages over 2 GiB need a
 later capability in the handshake, which rayforce-q does not offer.
 
+The same 256 MiB bounds what the server sends: a reply (or a `.q.post` frame),
+header included, is never compressed, and one over 256 MiB is refused before
+any byte is written. The request it answers gets a `limit` error and the
+connection stays open; `.q.post` returns the `limit` error to the script.
+Replies the peer is slow to read are queued up to the same 256 MiB.
+
 A frame whose header declares more than its limit fails the read, and the
 connection is closed. A compressed frame can declare a small size on the wire
 and an uncompressed size over the limit. Decompression refuses that one, and
