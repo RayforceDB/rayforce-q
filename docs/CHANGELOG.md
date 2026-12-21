@@ -24,6 +24,25 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   `q_conn_attach_opts(poll, fd, 0)`, and unknown flag bits return -1 with the
   fd untouched.
 
+### Changed
+
+- **The line logged when an async frame fails now says which connection and
+  why.** An async frame has no reply, so a failure was reported only as `q:
+  async message raised an error`, with no handle, no error and no way to tell
+  a `.q.on 'async` hook that raised from a restricted connection that refused
+  a source string. It is now `q: async message raised an error (handle=0
+  code=access msg="restricted")`, and for a string refused on a restricted
+  connection it also carries the text: `q: async message raised an error
+  (handle=0 code=access msg="source text disabled on restricted q connection"
+  text="(set fromstr 99)")`. The old `q: async message raised an error`
+  prefix is kept, so existing log matching still works; the `text=` field
+  and the code tell a refusal from a hook error. `text` is the first 64 bytes
+  of the string, with control characters, quotes, backslashes and non-ASCII
+  bytes escaped (`\n`, `\x01`), and the message is cut at 128 bytes, so a
+  peer cannot flood or forge log lines. A raise's text is read only for a
+  frame that was evaluated, never left over from an earlier request. Nothing
+  but the stderr text changes.
+
 ### Notes
 
 - **2.7.0 restricted outbound connections under `-U`, and should have listed

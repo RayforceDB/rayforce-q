@@ -398,6 +398,30 @@ static ray_t *q_source_refused(void) {
   return ray_error("access", "source text disabled on restricted q connection");
 }
 
+/* Copy up to `n` bytes of `src` into `dst` (capacity `cap`, NUL-terminated)
+ * as printable text: control characters, DEL, non-ASCII bytes, `\` and `"` are
+ * escaped, so peer-controlled bytes never reach the log raw. Output is
+ * bounded by `cap`; a NULL `src` yields "". */
+static void q_log_escape(char *dst, size_t cap, const char *src, size_t n) {
+  size_t o = 0;
+  for (size_t i = 0; src != NULL && i < n && o + 5 <= cap; i++) {
+    unsigned char c = (unsigned char)src[i];
+    if (c == '\n')
+      o += (size_t)snprintf(dst + o, cap - o, "\\n");
+    else if (c == '\r')
+      o += (size_t)snprintf(dst + o, cap - o, "\\r");
+    else if (c == '\t')
+      o += (size_t)snprintf(dst + o, cap - o, "\\t");
+    else if (c == '\\' || c == '"')
+      o += (size_t)snprintf(dst + o, cap - o, "\\%c", c);
+    else if (c < 0x20 || c >= 0x7f)
+      o += (size_t)snprintf(dst + o, cap - o, "\\x%02x", c);
+    else
+      dst[o++] = (char)c;
+  }
+  dst[o < cap ? o : cap - 1] = '\0';
+}
+
 /* `.q.dispatch_sync`: what a sync q request means. With a `.q.on 'sync` hook
  * installed the hook answers it; otherwise it is evaluated by default. A
  * sync request that is journaled while a hook is installed is journaled as a
@@ -1326,8 +1350,16 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   /* Source text is a much wider authority than a subscriber or restricted
    * listener needs. Refuse it before hooks and before the WAL: replay must
    * never turn a request rejected live into executable input. */
-  if (cd->restricted && req && !RAY_IS_ERR(req) && req->type == -RAY_STR)
+  /* The head of a refused string is kept for the async log line below, once
+   * req is released: it is what tells a refusal from a hook error. */
+  char refused[64 * 4 + 1] = "";
+  int source_refused = 0;
+  if (cd->restricted && req && !RAY_IS_ERR(req) && req->type == -RAY_STR) {
     result = q_source_refused();
+    source_refused = 1;
+    size_t n = ray_str_len(req);
+    q_log_escape(refused, sizeof refused, ray_str_ptr(req), n < 64 ? n : 64);
+  }
   if (result == NULL && req && hdr.msgtype == Q_MSG_SYNC)
     result = q_journal_request(req); /* io/limit error => do not evaluate */
   if (result == NULL) {
@@ -1363,7 +1395,27 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   } else if (result != NULL && RAY_IS_ERR(result)) {
     /* Async has no reply channel, so an error here would vanish silently —
      * the one place an operator could learn a push handler is broken. */
-    fprintf(stderr, "q: async message raised an error\n");
+    char msg[128 * 4 + 1];
+    char raised[256];
+    const char *detail = ray_error_msg();
+    /* A raise leaves its value in a separate slot, not here. Only a frame
+     * that was evaluated owns it: otherwise the slot holds an earlier
+     * request's raise (as in q_send_result). */
+    if (evaluated && Q_HAVE_RAISE(ray_raise_render) &&
+        ray_raise_render(raised, sizeof raised))
+      detail = raised;
+    const char *code = ray_err_code(result);
+    q_log_escape(msg, sizeof msg, detail, detail ? strnlen(detail, 128) : 0);
+    if (source_refused)
+      fprintf(stderr,
+              "q: async message raised an error (handle=%lld code=%s "
+              "msg=\"%s\" text=\"%s\")\n",
+              (long long)id, code ? code : "error", msg, refused);
+    else
+      fprintf(stderr,
+              "q: async message raised an error (handle=%lld code=%s "
+              "msg=\"%s\")\n",
+              (long long)id, code ? code : "error", msg);
   }
   if (result)
     q_release_any(result);
