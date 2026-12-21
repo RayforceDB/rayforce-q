@@ -209,7 +209,8 @@ whoever connects to it. A connection opened with `.q.connect` (or attached
 with `q_conn_attach`) sits on the same poll, so under `-U` it is restricted
 as well, and has been since 2.7.0. A publisher's `` (`upd;packet) `` still
 reaches `upd`, but `upd` runs restricted, so its `set` fails with `access`,
-and the journal shows only `q: async message raised an error`. The peer you
+and the log shows `q: async message raised an error (handle=N code=access
+msg="restricted")`. The peer you
 dial is your choice, so you can trust it explicitly:
 
 ```clojure

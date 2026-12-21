@@ -597,6 +597,101 @@ else
   echo "SKIP: core has no ray_ipc_set_auto_journal_eval - skipping read-only allow-list tests"
 fi
 
+# ---- A failed async frame is logged with its handle, code and message, and a
+# source string refused on a restricted listener also with the escaped head of
+# the text (`text=`), so the two failures can be told apart under one prefix. Frames are sent raw, so this
+# runs without a q binary.
+echo "checking the async error log line..."
+ASYNCRPORT="$(free_port)"
+"$DRIVER" --serve-restricted "$ASYNCRPORT" 2>"$WORK/async-refused.err" &
+PIDS+=("$!")
+ASYNCHPORT="$(free_port)"
+"$DRIVER" --serve "$ASYNCHPORT" 2>"$WORK/async-hook.err" &
+PIDS+=("$!")
+ASYNCSPORT="$(free_port)"
+"$DRIVER" --serve "$ASYNCSPORT" 2>"$WORK/async-stale.err" &
+PIDS+=("$!")
+wait_for_port "$HOST" "$ASYNCRPORT" || { echo "restricted listener did not come up" >&2; exit 1; }
+wait_for_port "$HOST" "$ASYNCHPORT" || { echo "hook listener did not come up" >&2; exit 1; }
+wait_for_port "$HOST" "$ASYNCSPORT" || { echo "listener did not come up" >&2; exit 1; }
+python3 - "$HOST" "$ASYNCRPORT" "$ASYNCHPORT" "$ASYNCSPORT" <<'PY'
+import socket
+import struct
+import sys
+
+host, rport, hport, sport = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+
+def chars(text):
+    text = text if isinstance(text, bytes) else text.encode()
+    return bytes([10, 0]) + struct.pack("<I", len(text)) + text
+
+def frame(msgtype, body):
+    return struct.pack("<BBBBI", 1, msgtype, 0, 0, 8 + len(body)) + body
+
+def read_frame(sock):
+    hdr = b''
+    while len(hdr) < 8:
+        chunk = sock.recv(8 - len(hdr))
+        if not chunk:
+            raise SystemExit("async-log test: server closed the connection")
+        hdr += chunk
+    left = struct.unpack("<I", hdr[4:])[0] - 8
+    while left > 0:
+        chunk = sock.recv(left)
+        if not chunk:
+            raise SystemExit("async-log test: truncated response")
+        left -= len(chunk)
+
+def connect(port):
+    s = socket.create_connection((host, port), 2.0)
+    s.sendall(bytes([3, 0]))
+    if s.recv(1) != bytes([3]):
+        raise SystemExit("bad Q handshake response")
+    return s
+
+# Restricted listener: a long string with a newline, a control byte, a quote
+# and a high byte. Frames are handled in order, so the sync reply that follows
+# means the async one has been logged.
+with connect(rport) as s:
+    s.sendall(frame(0, chars(b'(+ 1 2)\n\x01"\xff' + b"x" * 200)))
+    s.sendall(frame(1, chars("1")))
+    read_frame(s)
+
+# Unrestricted listener with a raising hook: an error, but no source text.
+with connect(hport) as s:
+    s.sendall(frame(1, chars('(.q.on \'async (fn [r] (raise "boom")))')))
+    read_frame(s)
+    s.sendall(frame(0, chars("(+ 1 2)")))
+    s.sendall(frame(1, chars("1")))
+    read_frame(s)
+
+# Async frames that fail without a raise of their own, after a request that
+# did raise: the log must not repeat that request's raise text. One is not
+# evaluated at all (a body that does not decode), one is a type error.
+with connect(sport) as s:
+    s.sendall(frame(1, chars('(try (raise "FIRST-ONLY") (fn [e] 1))')))
+    read_frame(s)
+    s.sendall(frame(0, bytes([101, 0, 0])))
+    s.sendall(frame(0, chars('(+ 1 "x")')))
+    s.sendall(frame(1, chars("1")))
+    read_frame(s)
+PY
+refused="$(grep '^q: async' "$WORK/async-refused.err" || true)"
+if ! grep -Eq '^q: async message raised an error \(handle=[0-9]+ code=access msg="source text disabled on restricted q connection" text="\(\+ 1 2\)\\n\\x01\\"\\xffx{53}"\)$' <<<"$refused"; then
+  echo "async refusal log line missing or malformed: $refused" >&2; exit 1
+fi
+hooked="$(grep '^q: async' "$WORK/async-hook.err" || true)"
+HOOKMSG='[^"]*'   # a core without ray_raise_render does not keep the raised text
+grep -q ray_raise_render "${CORE_SRC:-/nonexistent}/lang/eval.h" 2>/dev/null && HOOKMSG='[^"]*boom[^"]*'
+if ! grep -Eq "^q: async message raised an error \\(handle=[0-9]+ code=[a-z]+ msg=\"$HOOKMSG\"\\)\$" <<<"$hooked"; then
+  echo "async hook error log line missing or malformed: $hooked" >&2; exit 1
+fi
+stale="$(grep '^q: async' "$WORK/async-stale.err" || true)"
+if [[ "$(wc -l <<<"$stale")" -ne 2 ]] || grep -q FIRST-ONLY <<<"$stale"; then
+  echo "async error log line repeats an earlier request's raise: $stale" >&2; exit 1
+fi
+echo "async error log lines ok"
+
 # ---- Leg 2: real-q interop against Rayforce server
 find_q
 if [[ -n "$QBIN" ]]; then
