@@ -157,7 +157,16 @@ ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg);
  * local errors to its own I/O kind and pass peer errors through as the
  * peer's, whatever their code. The local codes are unchanged (`handle`,
  * `io`, `send`, `timeout`, `empty`, `q client: malformed response`); rely
- * on *local, not on the code or on the message text. */
+ * on *local, not on the code or on the message text.
+ *
+ * Limit: for a compressed RESPONSE, the classification ignores the error text
+ * and looks only at the error type byte, which is the first decoded byte.
+ * The decoder does not ignore it: it still checks the text. So a compressed
+ * body that is only the error type byte decodes to the decoder's "malformed
+ * error frame" error and is reported with *local 0, as the peer's answer,
+ * where the same body uncompressed is reported with *local 1. A compressed
+ * error whose text does not decode (for example, one with no terminating NUL)
+ * is refused by the decoder and is reported with *local 1. */
 ray_t *q_conn_send_ex(ray_poll_t *poll, int64_t id, ray_t *msg, int *local);
 
 /* Send `msg` as a q ASYNC frame on an open connection, inbound or outbound,

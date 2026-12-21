@@ -16,7 +16,11 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   RESPONSE that was empty or did not decode) and to 0 for what the peer
   answered, an error included. `local` may be NULL. `q_conn_send` is
   unchanged in signature, codes and behaviour; a timed-out send still answers
-  `timeout`.
+  `timeout`. One limit: for a compressed peer frame, the classification
+  ignores the error text and looks only at the error type byte (the decoder
+  still checks the text), so a compressed RESPONSE that is only that type
+  byte reads as the peer's answer (`local` 0), where the uncompressed form
+  reads as local (1). See `q_server.h`.
 
 - **`.q.connect ... 'trusted` opens a trusted outbound connection.** Under
   `-U` (a poll set with `ray_poll_set_restricted`), a connection the script
