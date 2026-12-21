@@ -1,0 +1,15 @@
+;; A string request refused on a restricted connection is a row, with the
+;; status `access`. Runs against `driver --serve-restricted` started with
+;; DRIVER_QUERYLOG=1 (run.sh): the listener refuses source text, so it cannot be
+;; asked to switch the log on. A list request is still evaluated, and is how
+;; the log is read back.
+
+(set h (.q.connect qhost qport))
+(>= h 0) -- true
+
+(.q.send h "(+ 1 2)") !- access
+(set t (.q.send h (list (quote .sys.querylog))))
+(count t) -- 1
+(get t 'status) -- ['access]
+(get t 'query) -- ["(+ 1 2)"]
+(.q.close h)

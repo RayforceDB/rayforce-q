@@ -1,0 +1,50 @@
+;; (.q.querylog): requests the q listener evaluates are written to the core's
+;; query log, `(.sys.querylog)`, only when asked. Runs against its own
+;; `driver --serve` (run.sh, Leg 1c), so the ring starts empty.
+;;
+;; A count or a read of the log runs inside a request whose own row lands after
+;; it answers, so each check sees the rows before it.
+
+(set h (.q.connect qhost qport))
+(>= h 0) -- true
+
+;; ---- default: off, and the core's log on records nothing from the q wire ----
+(.q.send h "(.q.querylog)") -- false
+(.q.send h "(.sys.querylog.enable 1)") -- 1
+(.q.send h "(+ 1 2)") -- 3
+(.q.send h "(+ 1 2") !- parse
+(.q.send h "(count (.sys.querylog))") -- 0
+
+;; ---- the switch ----------------------------------------------------------
+;; Both calls run with the switch off, so neither is a row.
+(.q.send h "(.q.querylog 1)") !- type
+(.q.send h "(.q.querylog true)") -- true
+
+;; ---- on: one row per request, with its status ----------------------------
+;; Rows so far: 0 the read below, 1 the sum, 2 the parse error, 3 the count.
+(.q.send h "(.q.querylog)") -- true
+(.q.send h "(+ 1 2)") -- 3
+(.q.send h "(+ 1 2") !- parse
+(.q.send h "(count (.sys.querylog))") -- 3
+(.q.send h "(at (get (.sys.querylog) 'query) 1)") -- "(+ 1 2)"
+(.q.send h "(at (get (.sys.querylog) 'status) 1)") -- 'ok
+(.q.send h "(at (get (.sys.querylog) 'query) 2)") -- "(+ 1 2"
+(.q.send h "(at (get (.sys.querylog) 'status) 2)") -- 'parse
+(.q.send h "(>= (at (get (.sys.querylog) 'duration-ms) 1) 0.0)") -- true
+
+;; A list request calls its head, as a publisher's (`upd;packet) does, and is
+;; logged by that head and its size on the wire. `set` answers with the lambda,
+;; which the q codec cannot encode, so the definition answers 0 instead.
+(.q.send h "(do (set upd (fn [x] (* 2 x))) 0)") -- 0
+(.q.send h (list 'upd 21)) -- 42
+(.q.send h "(like (last (get (.sys.querylog) 'query)) \"(upd ...) * B\")") -- true
+(.q.send h "(last (get (.sys.querylog) 'status))") -- 'ok
+
+;; ---- off again: nothing more is written ----------------------------------
+;; The call that switches it off began with the switch on, so it is the last row.
+(.q.send h "(.q.querylog false)") -- false
+(.q.send h "(do (set n0 (count (.sys.querylog))) n0)") -- 14
+(.q.send h "(+ 1 2)") -- 3
+(.q.send h "(== n0 (count (.sys.querylog)))") -- true
+
+(.q.close h)

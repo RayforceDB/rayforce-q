@@ -333,3 +333,21 @@ The contract:
 - Nothing is persisted. The list is process-wide and lives as long as the runtime (`q_env_register()` drops what an earlier runtime left). Set it at load time, before the listener opens, like the hooks; it takes effect for the requests that arrive after the call. `.q.readonly` is a restricted builtin, so a restricted (remote) evaluation cannot change it.
 - The default is the empty list: every sync request is journaled, as before.
 - Replay is unaffected: unlisted requests, hooked ones included, are recorded and replayed as they were; the unrecorded reads have nothing to replay. `.q.dispatch_sync` is not involved.
+
+### Query log: `.q.querylog`
+
+The core records each request its native IPC server evaluates as a row of `(.sys.querylog)` while the log is on (`-Q 1`, `.sys.querylog.enable`). The q listener does not write there unless asked:
+
+```
+(.q.querylog true)    ;; each request the q listener evaluates becomes a row
+(.q.querylog)         ;; the switch (a bool)
+(.q.querylog false)   ;; back to the default
+```
+
+In C: `q_querylog_set(on)`, `q_querylog_get()`, `q_querylog_forget()` (see `q_server.h`).
+
+- A row carries the finish time, the duration (decode included) and the status: `ok`, the error's code when the request fails, `access` for source text refused on a restricted connection. A string request is logged verbatim; a list request, the shape a q publisher pushes, as its head and the frame's size on the wire (`(upd ...) 132 B`). A frame that does not decode is a row, and so is an async frame (its status is what the `.q.on 'async` hook raised, if it raised). A RESPONSE frame answers a parked `.q.send` and is not a request.
+- Two switches, both needed: this one says whether the q wire feeds the ring, the core's says whether the ring is on. With the core's log off nothing is written, as before.
+- The default is off and then behaviour is unchanged. The switch is process-wide, not persisted, and cleared by `q_env_register()`. A request that turns it on is not itself a row (the log was off when it began); one that turns it off is.
+- `.q.querylog` is a restricted builtin, so a restricted (remote) evaluation cannot change it.
+- The core's `ray_qlog_end` has a fifth parameter on dev (`const char *dropped`) that the releases up to v3.6.0 lack. `q_server.c` picks the matching call from the declared type, so it builds against both.

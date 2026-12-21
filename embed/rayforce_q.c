@@ -338,6 +338,21 @@ static ray_t *qb_readonly(ray_t **args, int64_t n) {
   return q_readonly_get();
 }
 
+/* (.q.querylog) -> whether q requests are written to the core's query log;
+ * (.q.querylog true|false) sets it and returns it. Off by default; see
+ * q_server.h. */
+static ray_t *qb_querylog(ray_t **args, int64_t n) {
+  if (n > 1)
+    return ray_error("arity", ".q.querylog takes zero or one argument");
+  if (n == 1) {
+    ray_t *a = args[0];
+    if (a == NULL || RAY_IS_ERR(a) || a->type != -RAY_BOOL)
+      return ray_error("type", ".q.querylog: expected true or false");
+    q_querylog_set(a->b8 != 0);
+  }
+  return ray_bool(q_querylog_get() != 0);
+}
+
 /* Bind a builtin under its reserved-namespace name (`.q.*`): ray_env_bind
  * builds the namespace dict, ray_env_bind_flat registers the flat name for REPL
  * completion. */
@@ -354,6 +369,7 @@ void q_env_register(void) {
   /* A runtime that is gone took its hooks' heap with it. */
   q_hooks_forget();
   q_readonly_forget();
+  q_querylog_forget();
 
   f = ray_fn_vary(".q.connect", RAY_FN_RESTRICTED, qb_connect);
   q_bind(".q.connect", f);
@@ -385,6 +401,10 @@ void q_env_register(void) {
 
   f = ray_fn_vary(".q.readonly", RAY_FN_RESTRICTED, qb_readonly);
   q_bind(".q.readonly", f);
+  ray_release(f);
+
+  f = ray_fn_vary(".q.querylog", RAY_FN_RESTRICTED, qb_querylog);
+  q_bind(".q.querylog", f);
   ray_release(f);
 
   f = ray_fn_unary(".q.dispatch_sync", RAY_FN_NONE, qb_dispatch_sync);

@@ -53,6 +53,8 @@
 #include "store/journal.h" /* ray_journal_is_open, ray_journal_write_bytes  */
 #include "store/serde.h" /* ray_ipc_header_t, ray_serde_size, ray_ser_raw   */
 
+#include "core/qlog.h" /* ray_qlog_begin/end: the .sys.querylog ring         */
+
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
@@ -1190,6 +1192,94 @@ static ray_selector_t *q_conn_selector(ray_poll_t *poll, int64_t id,
   return cd->magic == Q_CONN_MAGIC && cd->gen == gen ? sel : NULL;
 }
 
+/* ---- Query log (`.q.querylog`) --------------------------------------------
+ * Off by default: a q request is not written to the core's query log unless
+ * the embedder asks (`q_querylog_set`, `(.q.querylog true)`). Even then a row
+ * is written only while the core's own log is on (`.sys.querylog.enable`,
+ * `-Q 1`): that switch owns the ring, this one only says whether the q wire
+ * feeds it. Both are process-wide. */
+static int q_querylog_on;
+
+int q_querylog_set(int on) {
+  q_querylog_on = on != 0;
+  return q_querylog_on;
+}
+
+int q_querylog_get(void) { return q_querylog_on; }
+
+void q_querylog_forget(void) { q_querylog_on = 0; }
+
+/* The query text a log row carries. A string request is the text itself.
+ * Anything else is summarised, not formatted: a push is a list whose head
+ * names the handler and whose payload can be a hundred megabytes of table,
+ * and formatting that back to source would cost more than evaluating it.
+ * The head and the frame's size say what it was. Returns the length written
+ * into `out`, at most `cap`. */
+static size_t q_log_source(ray_t *req, int64_t body, char *out, size_t cap) {
+  int n;
+  if (req == NULL || RAY_IS_ERR(req)) {
+    n = snprintf(out, cap, "malformed request, %lld B", (long long)body);
+  } else if (req->type == -RAY_STR) {
+    size_t len = ray_str_len(req);
+    if (len > cap)
+      len = cap;
+    memcpy(out, ray_str_ptr(req), len);
+    return len;
+  } else {
+    ray_t *name = NULL;
+    if (req->type == RAY_LIST && ray_len(req) > 0) {
+      ray_t *head = ((ray_t **)ray_data(req))[0];
+      if (head && head->type == -RAY_SYM)
+        name = ray_sym_str(head->i64);
+    }
+    if (name && !RAY_IS_ERR(name))
+      n = snprintf(out, cap, "(%.*s ...) %lld B", (int)ray_str_len(name),
+                   ray_str_ptr(name), (long long)body);
+    else
+      n = snprintf(out, cap, "(...) %lld B", (long long)body);
+  }
+  if (n < 0)
+    return 0;
+  return (size_t)n < cap ? (size_t)n : cap;
+}
+
+/* The core's ray_qlog_end gained a trailing `const char *dropped` (the code of
+ * an error the caller freed instead of returning) after v3.6.0, and no macro
+ * marks it. _Generic picks, by the declared type of ray_qlog_end, the one
+ * wrapper whose parameter has exactly that type, so each core is called through
+ * its own signature and the other wrapper is never called. Both record the
+ * same row: this server keeps the error until the row is written, so the
+ * status needs no `dropped`. */
+typedef void (*q_qlog_end4_t)(ray_qlog_ctx_t *, const char *, size_t, ray_t *);
+typedef void (*q_qlog_end5_t)(ray_qlog_ctx_t *, const char *, size_t, ray_t *,
+                              const char *);
+
+static void q_qlog_end_v4(q_qlog_end4_t fn, ray_qlog_ctx_t *qc, const char *src,
+                          size_t len, ray_t *result) {
+  fn(qc, src, len, result);
+}
+
+static void q_qlog_end_v5(q_qlog_end5_t fn, ray_qlog_ctx_t *qc, const char *src,
+                          size_t len, ray_t *result) {
+  fn(qc, src, len, result, NULL);
+}
+
+#define Q_QLOG_END(qc, src, len, result)                                       \
+  _Generic(&ray_qlog_end,                                                      \
+      q_qlog_end4_t: q_qlog_end_v4,                                            \
+      q_qlog_end5_t: q_qlog_end_v5)(&ray_qlog_end, qc, src, len, result)
+
+/* Close a request's log scope: one row with its status (the error's code
+ * when `result` is one) and duration. A no-op when the scope was not opened. */
+static void q_qlog_finish(ray_qlog_ctx_t *qc, ray_t *req, int64_t body,
+                          ray_t *result) {
+  if (!qc->measure.active)
+    return;
+  char qsrc[RAY_QLOG_QUERY_MAX];
+  size_t qsrc_len = q_log_source(req, body, qsrc, sizeof qsrc);
+  Q_QLOG_END(qc, qsrc, qsrc_len, result);
+}
+
 static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   q_conn_t *cd = (q_conn_t *)sel->data;
   if (!sel->rx.buf || sel->rx.buf->offset <= 0)
@@ -1246,6 +1336,14 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   q_header_t hdr = cd->hdr;
   int64_t id = sel->id;
   char err[128] = {0};
+  int64_t body_len = cd->rx_body_len;
+  /* Opt-in query log (`.q.querylog`): one row per request this server
+   * evaluates, decode included, as the native IPC server records its own. A
+   * RESPONSE is data for a parked q_conn_send, not a query, and stays out.
+   * A no-op unless enabled here and in the core. */
+  ray_qlog_ctx_t qc = {0};
+  if (q_querylog_on && hdr.msgtype != Q_MSG_RESPONSE)
+    ray_qlog_begin(&qc);
   ray_t *req = q_decode_bounded(cd->rx_body, cd->rx_body_len, hdr.compressed,
                                 q_conn_max_body(cd), err, sizeof err);
   /* Kept for the close below. The error's code holds 7 bytes, and the next
@@ -1306,6 +1404,12 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
               "connection: %s\n",
               (unsigned)hdr.size,
               req ? reason : (err[0] ? err : "decode failed"));
+    if (qc.measure.active) {
+      ray_t *bad = req ? req : ray_error("q server: malformed request", NULL);
+      q_qlog_finish(&qc, bad, body_len, bad);
+      if (req == NULL)
+        q_release_any(bad);
+    }
     q_release_any(req);
     ray_poll_deregister(poll, id);
     return NULL;
@@ -1348,6 +1452,7 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   }
   q_restrict_leave(&prev_restricted);
   q_current_handle = prev_handle;
+  q_qlog_finish(&qc, req, body_len, result);
   if (req)
     q_release_any(req);
 

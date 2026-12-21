@@ -1,0 +1,29 @@
+;; An async frame is a row too, with the status of what handled it. Runs on the
+;; server 01_querylog.rfl used, against the same ring, so every check reads the
+;; last row. A read adds a row of its own, which is why each check follows a
+;; frame of its own. The frames are posted with `.q.post` (the driver runs
+;; with --poll) and are in order before the sync request that follows them.
+
+(set h (.q.connect qhost qport))
+(>= h 0) -- true
+(.q.send h "(.q.querylog true)") -- true
+
+;; ---- an async string that succeeds: `ok` ----------------------------------
+(.q.post h "(+ 20 22)")
+(.q.send h "(like (last (get (.sys.querylog) 'query)) \"(+ 20 22)\")") -- true
+(.q.post h "(+ 20 22)")
+(.q.send h "(== (last (get (.sys.querylog) 'status)) 'ok)") -- true
+
+;; ---- one that fails to parse: the parse error's code ----------------------
+(.q.post h "(+ 1 2")
+(.q.send h "(== (last (get (.sys.querylog) 'status)) 'parse)") -- true
+
+;; ---- a `.q.on 'async` hook that raises: the status is its error's code ----
+(.q.send h "(do (.q.on 'async (fn [r] (+ 1 \"a\"))) 0)") -- 0
+(.q.post h "(+ 20 22)")
+(.q.send h "(== (last (get (.sys.querylog) 'status)) 'type)") -- true
+(.q.post h "(+ 20 22)")
+(.q.send h "(like (last (get (.sys.querylog) 'query)) \"(+ 20 22)\")") -- true
+
+(.q.send h "(do (.q.on 'async 0) (.q.querylog false) 0)") -- 0
+(.q.close h)
