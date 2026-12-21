@@ -339,3 +339,4 @@ The contract:
 - Nothing is persisted. The list is process-wide and lives as long as the runtime (`q_env_register()` drops what an earlier runtime left). Set it at load time, before the listener opens, like the hooks; it takes effect for the requests that arrive after the call. `.q.readonly` is a restricted builtin, so a restricted (remote) evaluation cannot change it.
 - The default is the empty list: every sync request is journaled, as before.
 - Replay is unaffected: unlisted requests, hooked ones included, are recorded and replayed as they were; the unrecorded reads have nothing to replay. `.q.dispatch_sync` is not involved.
+- A string request holding a NUL byte is refused with a `parse` error before a hook or the journal sees it, listed head or not, so it is never recorded and a replay cannot run a prefix of it.

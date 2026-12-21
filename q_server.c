@@ -398,6 +398,23 @@ static ray_t *q_source_refused(void) {
   return ray_error("access", "source text disabled on restricted q connection");
 }
 
+/* The answer to request text that holds a NUL byte, or NULL when `req` is not
+ * such a string. The parser takes the text as a C string, which ends at the
+ * first NUL, so what ran was a prefix of what was sent: "(+ 1 2)\0(+ 5 5)"
+ * answered 3. q refuses such text (`'char`) rather than run part of it. The
+ * error is the one any other source the parser cannot take gets, so a client
+ * that handles a bad expression handles this. Every path that evaluates
+ * request text asks first, so a hook and the journal see the text, and with
+ * it the replay, only when it is whole. */
+static ray_t *q_nul_refused(ray_t *req) {
+  if (req == NULL || RAY_IS_ERR(req) || req->type != -RAY_STR)
+    return NULL;
+  size_t len = ray_str_len(req);
+  if (len == 0 || memchr(ray_str_ptr(req), '\0', len) == NULL)
+    return NULL;
+  return ray_error("parse", "request text contains a NUL byte");
+}
+
 /* `.q.dispatch_sync`: what a sync q request means. With a `.q.on 'sync` hook
  * installed the hook answers it; otherwise it is evaluated by default. A
  * sync request that is journaled while a hook is installed is journaled as a
@@ -418,6 +435,9 @@ ray_t *q_dispatch_sync(ray_t *req) {
     return ray_error("q server: malformed request", NULL);
   if (req->type == -RAY_STR && ray_eval_get_restricted())
     return q_source_refused();
+  ray_t *nul = q_nul_refused(req);
+  if (nul != NULL)
+    return nul;
   ray_t *hook = q_hooks[Q_HOOK_SYNC];
   return hook != NULL ? q_hook_apply(hook, req) : q_eval_default(req);
 }
@@ -1355,6 +1375,8 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
    * never turn a request rejected live into executable input. */
   if (cd->restricted && req && !RAY_IS_ERR(req) && req->type == -RAY_STR)
     result = q_source_refused();
+  if (result == NULL)
+    result = q_nul_refused(req); /* before a hook and the WAL, as above */
   if (result == NULL && req && hdr.msgtype == Q_MSG_SYNC)
     result = q_journal_request(req); /* io/limit error => do not evaluate */
   if (result == NULL) {

@@ -306,6 +306,63 @@ with socket.create_connection((host, port), 2.0) as s:
         raise SystemExit(f"raise-scope test: connection unusable afterwards: {third!r}")
 PY
 
+echo "checking request text with a NUL byte is refused..."
+python3 - "$HOST" "$SERVERPORT" <<'PY'
+import socket
+import struct
+import sys
+
+host, port = sys.argv[1], int(sys.argv[2])
+
+def read_frame(sock):
+    hdr = b''
+    while len(hdr) < 8:
+        chunk = sock.recv(8 - len(hdr))
+        if not chunk:
+            raise SystemExit("NUL request test: server closed the connection")
+        hdr += chunk
+    size = struct.unpack("<I", hdr[4:])[0] - 8
+    body = b''
+    while len(body) < size:
+        chunk = sock.recv(size - len(body))
+        if not chunk:
+            raise SystemExit("NUL request test: truncated response")
+        body += chunk
+    return body
+
+def chars(text):
+    return bytes([10, 0]) + struct.pack("<I", len(text)) + text
+
+def frame(msgtype, body):
+    return struct.pack("<BBBBI", 1, msgtype, 0, 0, 8 + len(body)) + body
+
+with socket.create_connection((host, port), 2.0) as s:
+    s.sendall(bytes([3, 0]))
+    if s.recv(1) != bytes([3]):
+        raise SystemExit("bad Q handshake response")
+    # Text cut at the NUL would have been a valid `(+ 1 2)`: it is refused, not
+    # answered with the prefix's value, and the connection stays usable.
+    s.sendall(frame(1, chars(b"(+ 1 2)\x00(+ 5 5)")))
+    r = read_frame(s)
+    if r[:1] != b'\x80' or b'NUL' not in r:
+        raise SystemExit(f"NUL request test: sync text was not refused: {r!r}")
+    s.sendall(frame(1, chars(b"\x00")))
+    r = read_frame(s)
+    if r[:1] != b'\x80':
+        raise SystemExit(f"NUL request test: a lone NUL was not refused: {r!r}")
+    # Async has no reply; the prefix `(set nulprobe 1)` must not have run.
+    s.sendall(frame(0, chars(b"(set nulprobe 1)\x00(+ 5 5)")))
+    s.sendall(frame(1, chars(b"nulprobe")))
+    r = read_frame(s)
+    if r[:1] != b'\x80':
+        raise SystemExit(f"NUL request test: the prefix of an async text ran: {r!r}")
+    s.sendall(frame(1, chars(b"(+ 1 2)")))
+    r = read_frame(s)
+    if r != bytes([0xf9]) + struct.pack("<q", 3):
+        raise SystemExit(f"NUL request test: connection unusable afterwards: {r!r}")
+print("NUL request checks ok")
+PY
+
 echo "checking unknown Q message type handling..."
 python3 - "$HOST" "$SERVERPORT" <<'PY'
 import socket
@@ -495,6 +552,45 @@ if grep -q RAY_IPC_HAS_SET_AUTO_JOURNAL_EVAL "${CORE_SRC:-/nonexistent}/core/ipc
   PIDS+=("$ROPID")
   wait_for_port "$HOST" "$ROPORT" || { echo "read-only server did not come up" >&2; exit 1; }
   "$DRIVER" --host "$HOST" --port "$ROPORT" "$RFL_DIR"/wal/*.rfl
+  # Request text with a NUL byte is refused before it reaches the WAL: nothing
+  # is appended, so a replay cannot run what the live request did not. The
+  # server is still on the log the rfl file opened ("ro.log", in its cwd).
+  echo "checking NUL request text is not journaled ..."
+  python3 - "$HOST" "$ROPORT" "$WORK/readonly/ro.log" <<'PY'
+import os
+import socket
+import struct
+import sys
+
+host, port, log = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+
+def read_frame(sock):
+    hdr = sock.recv(8, socket.MSG_WAITALL)
+    return sock.recv(struct.unpack("<I", hdr[4:])[0] - 8, socket.MSG_WAITALL)
+
+def chars(text):
+    return bytes([10, 0]) + struct.pack("<I", len(text)) + text
+
+def sync(sock, text):
+    body = chars(text)
+    sock.sendall(struct.pack("<BBBBI", 1, 1, 0, 0, 8 + len(body)) + body)
+    return read_frame(sock)
+
+with socket.create_connection((host, port), 2.0) as s:
+    s.sendall(bytes([3, 0]))
+    if s.recv(1) != bytes([3]):
+        raise SystemExit("bad Q handshake response")
+    before = os.path.getsize(log)
+    r = sync(s, b"(set nulj 1)\x00(+ 5 5)")
+    if r[:1] != b'\x80':
+        raise SystemExit(f"NUL journal test: text was not refused: {r!r}")
+    if os.path.getsize(log) != before:
+        raise SystemExit("NUL journal test: the refused request was journaled")
+    sync(s, b"(set nulj 2)")  # control: a whole request does grow the log
+    if os.path.getsize(log) <= before:
+        raise SystemExit("NUL journal test: control request was not journaled")
+print("NUL journal checks ok")
+PY
   kill "$ROPID" 2>/dev/null || true
   wait "$ROPID" 2>/dev/null || true
 else
