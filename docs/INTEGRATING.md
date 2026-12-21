@@ -249,6 +249,12 @@ connection a `q_serve` listener accepted is held to 256 MiB per frame body,
 on the wire and decompressed. Messages over 2 GiB need a
 later capability in the handshake, which rayforce-q does not offer.
 
+The same 256 MiB bounds what the server sends: a reply (or a `.q.post` frame),
+header included, is never compressed, and one over 256 MiB is refused before
+any byte is written. The request it answers gets a `limit` error and the
+connection stays open; `.q.post` returns the `limit` error to the script.
+Replies the peer is slow to read are queued up to the same 256 MiB.
+
 A frame whose header declares more than its limit fails the read, and the
 connection is closed. A compressed frame can declare a small size on the wire
 and an uncompressed size over the limit. Decompression refuses that one, and
@@ -333,3 +339,4 @@ The contract:
 - Nothing is persisted. The list is process-wide and lives as long as the runtime (`q_env_register()` drops what an earlier runtime left). Set it at load time, before the listener opens, like the hooks; it takes effect for the requests that arrive after the call. `.q.readonly` is a restricted builtin, so a restricted (remote) evaluation cannot change it.
 - The default is the empty list: every sync request is journaled, as before.
 - Replay is unaffected: unlisted requests, hooked ones included, are recorded and replayed as they were; the unrecorded reads have nothing to replay. `.q.dispatch_sync` is not involved.
+- A string request holding a NUL byte is refused with a `parse` error before a hook or the journal sees it, listed head or not, so it is never recorded and a replay cannot run a prefix of it.
