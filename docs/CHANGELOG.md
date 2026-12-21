@@ -26,6 +26,16 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
 
 ### Fixed
 
+- **`make rayforce` builds on core v3.6.0 and later again.** Core v3.6.0
+  replaced the `port > 0` tests in `src/app/main.c` with a `serve` flag, so
+  the four `sed` anchors that keep the process alive for `-q` no longer
+  matched and the build stopped at "the -q keep-alive patch did not apply to
+  this core". The patch now has an anchor for each form and applies the one
+  the core has, so it builds on core v3.5.0 and earlier (`port > 0`) and on
+  v3.6.0 and later (`serve`). The guard is unchanged in strength: exactly
+  four sites must be patched, otherwise the build fails with a message naming
+  the count.
+
 - **A request whose text holds a NUL byte is refused, not run up to the NUL.**
   The server handed a string request to the parser as a C string, which ends at
   the first NUL, so `h "(+ 1 2)\0(+ 5 5)"` answered `3`, the first form only,
