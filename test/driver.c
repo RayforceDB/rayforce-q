@@ -25,6 +25,7 @@
 #include <rayforce.h>
 
 #include "core/poll.h"    /* ray_poll_create / run / destroy        */
+#include "core/qlog.h"    /* ray_qlog_set_enabled                   */
 #include "core/runtime.h" /* ray_runtime_set_poll                   */
 #include "lang/env.h"     /* ray_env_bind, ray_env_bind_flat, ray_fn_unary */
 #include "lang/eval.h"    /* ray_eval_set_restricted                */
@@ -85,6 +86,14 @@ static int run_server(int port, int restricted) {
   }
   ray_runtime_set_poll(poll);
   ray_poll_set_restricted(poll, restricted != 0);
+  /* DRIVER_QUERYLOG=1: the q wire feeds the core's query log from the start.
+   * A restricted listener cannot be asked to (both switches are restricted
+   * builtins and it refuses source text), so the test sets them here. */
+  const char *ql = getenv("DRIVER_QUERYLOG");
+  if (ql != NULL && ql[0] == '1') {
+    q_querylog_set(1);
+    ray_qlog_set_enabled(true);
+  }
   if (q_serve(poll, port) < 0) {
     fprintf(stderr, "driver: cannot listen on port %d\n", port);
     ray_poll_destroy(poll);

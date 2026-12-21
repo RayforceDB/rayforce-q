@@ -50,6 +50,28 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   fd, flags)` takes `Q_CONN_TRUSTED`. `q_conn_attach(poll, fd)` is
   `q_conn_attach_opts(poll, fd, 0)`, and unknown flag bits return -1 with the
   fd untouched.
+- **`.q.querylog` writes q requests to the core's query log, on request.**
+  Requests the `-q` listener serves were never recorded in `(.sys.querylog)`,
+  the ring the core's native IPC server feeds (`-Q 1`,
+  `.sys.querylog.enable`), so what the q wire costs the poll thread, and
+  which pushes fail, could not be read there. `(.q.querylog true)` makes each
+  request the listener evaluates one row: finish time, duration with decode
+  included, and status (the error's code when it fails, `access` for source
+  text refused on a restricted connection, `ok` otherwise). A string request
+  is logged verbatim; a list request, the shape a q publisher pushes, as its
+  head and the frame's size (`(upd ...) 132 B`), because formatting a pushed
+  table back to source would cost more than the push. Async frames are rows
+  too, with the status of what the `.q.on 'async` hook raised. A frame that
+  does not decode is a row, and a RESPONSE frame, which is data for a parked
+  `.q.send`, is not. Rows are written only while the core's own log is on.
+  **The default is unchanged: off**, and then nothing is written, as before.
+  `(.q.querylog)` returns the switch and `(.q.querylog false)` clears it. It
+  changes no existing `.q.*` verb and no wire behaviour; it adds one
+  restricted verb and, for embedders, `q_querylog_set`, `q_querylog_get` and
+  `q_querylog_forget` (`q_env_register` clears the switch for a new runtime).
+  The server builds against core releases whose `ray_qlog_end` takes four
+  arguments and against core dev, where it takes a fifth (`dropped`).
+
 - **`q_connect_gai_error()`** returns the `getaddrinfo` code (`EAI_*`, for
   `gai_strerror`) when the calling thread's latest `q_connect` or
   `q_connect_opts` returned `Q_ERR_SOCKET` because the host did not resolve,

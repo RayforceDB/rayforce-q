@@ -313,6 +313,29 @@ int q_readonly_set(ray_t *syms);
 ray_t *q_readonly_get(void);
 void q_readonly_forget(void);
 
+/* ===== Query log (opt-in) =====
+ *
+ * The core records every request its native IPC server evaluates in a ring,
+ * `(.sys.querylog)`, while the log is on (`.sys.querylog.enable`, `-Q 1`).
+ * The q listener does not feed that ring unless asked: q_querylog_set(1)
+ * makes each request this server evaluates one row, decode included, with its
+ * finish time, duration and status (the error's code when it fails, `access`
+ * for a string refused on a restricted connection). A string request is
+ * logged verbatim; a list request, the shape a q publisher pushes, as its head
+ * and the frame's size (`(upd ...) 132 B`), because formatting a pushed table
+ * back to source would cost more than the push. A frame that does not decode
+ * is a row too. A RESPONSE frame is data for a parked q_conn_send and is
+ * never logged. Async frames are logged like sync ones (their status is what
+ * a `.q.on 'async` hook raised, if it did).
+ *
+ * The default is 0: nothing is written, as before. Rows still need the core's
+ * own log on. The switch is process-wide and not persisted. q_querylog_set
+ * returns the new value, q_querylog_get the current one, q_querylog_forget
+ * clears it (q_env_register does this for a new runtime). */
+int q_querylog_set(int on);
+int q_querylog_get(void);
+void q_querylog_forget(void);
+
 /* `.q.dispatch_sync`: the sync request `req` (borrowed) answered by the
  * installed sync hook, or by the default evaluation when there is none. A sync
  * request received while a WAL is open and a sync hook is installed is

@@ -606,6 +606,30 @@ else
   echo "SKIP: core has no ray_ipc_set_auto_journal_eval - skipping read-only allow-list tests"
 fi
 
+# ---- Leg 1c: the opt-in query log (.q.querylog), no q needed
+# A private server: the core's ring and the switch are process-wide, so the
+# file starts from an empty ring and a default (off) listener.
+echo "running query log opt-in tests ..."
+QLPORT="$(free_port)"
+"$DRIVER" --serve "$QLPORT" 2>"$WORK/querylog.err" &
+QLPID=$!
+PIDS+=("$QLPID")
+wait_for_port "$HOST" "$QLPORT" || { echo "query log server did not come up" >&2; exit 1; }
+"$DRIVER" --poll --host "$HOST" --port "$QLPORT" "$RFL_DIR"/querylog/0[12]_*.rfl
+kill "$QLPID" 2>/dev/null || true
+wait "$QLPID" 2>/dev/null || true
+
+# A restricted listener refuses source text; the refusal is a row too. Both
+# switches are restricted builtins, so the driver turns them on at start.
+QLRPORT="$(free_port)"
+DRIVER_QUERYLOG=1 "$DRIVER" --serve-restricted "$QLRPORT" 2>"$WORK/querylog-restricted.err" &
+QLRPID=$!
+PIDS+=("$QLRPID")
+wait_for_port "$HOST" "$QLRPORT" || { echo "restricted query log server did not come up" >&2; exit 1; }
+"$DRIVER" --host "$HOST" --port "$QLRPORT" "$RFL_DIR"/querylog/03_*.rfl
+kill "$QLRPID" 2>/dev/null || true
+wait "$QLRPID" 2>/dev/null || true
+
 # ---- A failed async frame is logged with its handle, code and message, and a
 # source string refused on a restricted listener also with the escaped head of
 # the text (`text=`), so the two failures can be told apart under one prefix. Frames are sent raw, so this
