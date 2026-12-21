@@ -232,7 +232,9 @@ static ssize_t q_send_all(int fd, const void *buf, size_t n) {
 }
 
 /* Connect one address with an optional timeout (ms)
- * Returns 0 on success, -1 on plain failure, -2 on timeout. */
+ * Returns 0 on success, -1 on plain failure, -2 on timeout. On failure errno
+ * names the cause: the connect error (also when it arrives through SO_ERROR
+ * after a non-blocking connect), or ETIMEDOUT when the timeout ran out. */
 static int q_connect_one(const struct addrinfo *p, int timeout_ms, int fd) {
   if (timeout_ms <= 0)
     return connect(fd, p->ai_addr, p->ai_addrlen) == 0 ? 0 : -1;
@@ -254,21 +256,33 @@ static int q_connect_one(const struct addrinfo *p, int timeout_ms, int fd) {
   do {
     pr = poll(&pfd, 1, timeout_ms);
   } while (pr < 0 && errno == EINTR);
-  if (pr == 0)
-    return -2; /* timeout */
+  if (pr == 0) {
+    errno = ETIMEDOUT; /* not the EINPROGRESS connect left */
+    return -2;         /* timeout */
+  }
   if (pr < 0)
     return -1;
 
   int soerr = 0;
   socklen_t slen = sizeof soerr;
-  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0 || soerr != 0)
+  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &slen) < 0)
     return -1;
+  if (soerr != 0) {
+    errno = soerr; /* the connect's own failure, e.g. ECONNREFUSED */
+    return -1;
+  }
 
   fcntl(fd, F_SETFL, flags); /* back to blocking */
   return 0;
 }
 
-/* Open a TCP connection. */
+/* The getaddrinfo code of this thread's latest q_connect_opts call, read by
+ * q_connect_gai_error. */
+static _Thread_local int q_gai_error;
+
+/* Open a TCP connection. On failure errno names the cause and survives the
+ * cleanup (close, freeaddrinfo); a name that does not resolve leaves its
+ * EAI_* code in q_gai_error. */
 static int q_open_socket(const char *host, int port, int timeout_ms,
                          int *timed_out) {
   *timed_out = 0;
@@ -280,26 +294,49 @@ static int q_open_socket(const char *host, int port, int timeout_ms,
   hints.ai_socktype = SOCK_STREAM;
 
   struct addrinfo *res = NULL;
-  if (getaddrinfo(host, service, &hints, &res) != 0 || res == NULL)
+  int gai = getaddrinfo(host, service, &hints, &res);
+  if (gai != 0 || res == NULL) {
+    int saved = errno;
+    q_gai_error = gai != 0 ? gai : EAI_NONAME;
+#ifdef EAI_SYSTEM
+    /* EAI_SYSTEM: errno holds the cause. Any other code has no errno that
+     * means it, so errno is cleared rather than left naming something
+     * earlier. */
+    errno = gai == EAI_SYSTEM ? saved : 0;
+#else
+    (void)saved;
+    errno = 0;
+#endif
     return -1;
+  }
 
   int fd = -1;
   int any_timeout = 0;
+  int sock_err = 0, conn_err = 0;
   for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
     fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
-    if (fd < 0)
+    if (fd < 0) {
+      sock_err = errno;
       continue;
+    }
     int rc = q_connect_one(p, timeout_ms, fd);
     if (rc == 0)
       break;
+    conn_err = errno;
     if (rc == -2)
       any_timeout = 1;
     close(fd);
     fd = -1;
   }
   freeaddrinfo(res);
-  if (fd < 0)
+  if (fd < 0) {
     *timed_out = any_timeout;
+    /* A timeout on any address is reported as Q_ERR_TIMEOUT, so errno then
+     * says ETIMEDOUT. Otherwise the last connect failure, or the last socket
+     * failure when no address got as far as connect (a family the host cannot
+     * open must not hide a refused connect on another). */
+    errno = any_timeout ? ETIMEDOUT : conn_err ? conn_err : sock_err;
+  }
   return fd;
 }
 
@@ -2419,8 +2456,11 @@ int q_connect(const char *host, int port, const char *user,
 
 int q_connect_opts(const char *host, int port, const char *user,
                    const char *password, int timeout_ms, int keepalive_ms) {
-  if (host == NULL || host[0] == '\0' || port < 1 || port > 65535)
+  q_gai_error = 0;
+  if (host == NULL || host[0] == '\0' || port < 1 || port > 65535) {
+    errno = EINVAL;
     return Q_ERR_SOCKET;
+  }
 
   int timed_out = 0;
   int fd = q_open_socket(host, port, timeout_ms, &timed_out);
@@ -2483,6 +2523,8 @@ int q_connect_opts(const char *host, int port, const char *user,
     ray_sock_set_keepalive(fd, keepalive_ms, true);
   return fd;
 }
+
+int q_connect_gai_error(void) { return q_gai_error; }
 
 int q_close(int fd) {
   if (fd < 0)

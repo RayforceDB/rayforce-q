@@ -56,7 +56,7 @@ Like `-p`, a `-q` listener keeps the process running after a startup script (`./
 
 With `-u PW` or `-U PW`, both the q listener and native IPC require the password from the login (`user:password`, or just `password`). A wrong or missing password closes the q handshake without a capability reply. The username is not an authorization identity, matching native IPC. Without a password flag, the q listener remains unauthenticated. `-U` additionally restricts evaluation on that connection; it is not a substitute for a password or transport security. Keep the q port on loopback (the default) or behind your own network controls.
 
-An empty (or whitespace-only) request answers `(::)`, like kdb's `h ""`. An engine error's text travels with its category (`'type: cannot add i64 and str`); an uncaught `(raise x)` arrives as the raised value alone, as in kdb+, so `(raise "custom failure")` is `'custom failure`. With a journal open (`.log.open`, `-l`/`-L`) every inbound **sync** q frame is journaled before it is evaluated, exactly as the core does for native IPC, and a failed journal write refuses the request with an `io` error; async frames are not journaled.
+An empty (or whitespace-only) request answers `(::)`, like kdb's `h ""`. A string request with a NUL byte in it is refused with a `parse` error (`request text contains a NUL byte`; q says `'char`) before any hook or the journal sees it, never run up to the NUL; an async one is logged, and `.q.dispatch_sync` refuses it the same way. An engine error's text travels with its category (`'type: cannot add i64 and str`); an uncaught `(raise x)` arrives as the raised value alone, as in kdb+, so `(raise "custom failure")` is `'custom failure`. With a journal open (`.log.open`, `-l`/`-L`) every inbound **sync** q frame is journaled before it is evaluated, exactly as the core does for native IPC, and a failed journal write refuses the request with an `io` error; async frames are not journaled.
 
 **Inbound connections** get the same handle, push and hook verbs as outbound ones, enough for a kdb-compatible pub/sub server:
 
@@ -106,7 +106,7 @@ encode instead of silently using the default wire kind everywhere.
 
 `.q.on.*` cannot be `set` from Rayfall (dotted names are reserved), hence the verb. A hook runs trusted, unlike the core's `.ipc.on.*` (see [Restricted connections](#restricted-connections)). A char-vector request from an unrestricted connection reaches the sync/async hook as an unparsed string. A hook error is encoded to the client (sync) or logged (async, open, close). `(.q.handle)` is valid inside all four hooks. Hooks are process-global and live as long as the runtime: `ray_poll_destroy` releases them after the open connections' close hooks have run, a runtime destroyed without a poll needs `q_hooks_release()` first, and `q_env_register()` (once per runtime) drops what an earlier runtime left.
 
-**Seeing the connections.** `'open` fires when the login handshake of an inbound connection completes, before any frame of it is read, so a script learns of a peer that has connected but not yet sent anything; its `(.q.handle)` is the value every later hook and frame of that connection sees. An error raised by the hook is logged and does not close the connection or stop the listener (as for `'close`). `(.q.handles)` returns one row per open, established inbound q connection (a login in progress, a connection being closed, and connections made with `.q.connect` are not listed), with the columns of the core's `(.ipc.handle h)` that mean the same thing: `handle` (what `(.q.handle)` yields for it), `queued_bytes` (bytes of `.q.post`ed or reply frames the socket has not taken yet) and `limit_bytes` (the cap on that queue, 256 MiB), all i64; with no connection it is an empty table with the same columns. Like `.q.post`, whose handles it lists, it is refused for a restricted (`-U`) peer; hooks and the embedding script can call it.
+**Seeing the connections.** `'open` fires when the login handshake of an inbound connection completes, before any frame of it is read, so a script learns of a peer that has connected but not yet sent anything; its `(.q.handle)` is the value every later hook and frame of that connection sees. An error raised by the hook is logged and does not close the connection or stop the listener (as for `'close`). `(.q.handles)` returns one row per open, established inbound q connection (a login in progress, a connection being closed, and connections made with `.q.connect` are not listed), with the columns of the core's `(.ipc.handle h)` that mean the same thing: `handle` (what `(.q.handle)` yields for it), `queued_bytes` (bytes of `.q.post`ed or reply frames the socket has not taken yet) and `limit_bytes` (the cap on that queue, 256 MiB; a reply or `.q.post` frame over it, header included, is refused with a `limit` error and the connection stays open), all i64; with no connection it is an empty table with the same columns. Like `.q.post`, whose handles it lists, it is refused for a restricted (`-U`) peer; hooks and the embedding script can call it.
 
 **Hooks and the WAL.** With a sync hook installed, a sync request that is journaled is recorded as `(.q.dispatch_sync (quote <request>))`; `.q.dispatch_sync` applies the sync hook installed at that moment, or evaluates by default when there is none. A replay therefore reproduces the live run if the application installs its hooks (`.q.on`) before `.log.replay`, which is the natural order, since it loads its code first; a replay without the hook evaluates the requests by default.
 
@@ -136,6 +136,8 @@ int    q_connect(const char *host, int port, const char *user,
 /* q_connect with the keepalive chosen: Q_KEEPALIVE_AUTO, Q_KEEPALIVE_OFF, or a budget in ms. */
 int    q_connect_opts(const char *host, int port, const char *user,
                       const char *password, int timeout_ms, int keepalive_ms);
+/* After Q_ERR_SOCKET from a host that does not resolve: its EAI_* code; else 0. */
+int    q_connect_gai_error(void);
 int    q_close(int fd);
 ray_t *q_send(int fd, ray_t *msg, char *err, size_t n);    /* -> ray_t*, or NULL + err */
 
@@ -180,6 +182,12 @@ int     q_serve_port(ray_poll_t *poll, int64_t id);  /* bound port of a q listen
 int64_t q_conn_attach(ray_poll_t *poll, int fd);
 int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags);
 
+/* Sync round-trip on an attached connection. _ex sets *local (when not NULL)
+ * to 1 for this module's own error (refused or failed exchange), 0 for what
+ * the peer answered, its errors included. See q_server.h. */
+ray_t  *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg);
+ray_t  *q_conn_send_ex(ray_poll_t *poll, int64_t id, ray_t *msg, int *local);
+
 /* Push, hooks (see the Rayfall verbs above). */
 ray_t  *q_conn_post(ray_poll_t *poll, int64_t id, ray_t *msg);  /* async frame; NULL or error */
 int     q_hook_set(int which, ray_t *fn);   /* Q_HOOK_SYNC / _ASYNC / _CLOSE / _OPEN; non-lambda clears */
@@ -210,7 +218,8 @@ whoever connects to it. A connection opened with `.q.connect` (or attached
 with `q_conn_attach`) sits on the same poll, so under `-U` it is restricted
 as well, and has been since 2.7.0. A publisher's `` (`upd;packet) `` still
 reaches `upd`, but `upd` runs restricted, so its `set` fails with `access`,
-and the journal shows only `q: async message raised an error`. The peer you
+and the log shows `q: async message raised an error (handle=N code=access
+msg="restricted")`. The peer you
 dial is your choice, so you can trust it explicitly:
 
 ```clojure

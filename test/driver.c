@@ -26,6 +26,7 @@
 
 #include "core/poll.h"    /* ray_poll_create / run / destroy        */
 #include "core/runtime.h" /* ray_runtime_set_poll                   */
+#include "lang/env.h"     /* ray_env_bind, ray_env_bind_flat, ray_fn_unary */
 #include "lang/eval.h"    /* ray_eval_set_restricted                */
 #include "q.h"            /* q_decode / q_connect / q_exchange      */
 #include "q_server.h"     /* q_serve                                */
@@ -2085,6 +2086,239 @@ static int frame_limit_listener_checks(const char *host, int port) {
   return failures;
 }
 
+/* One q_conn_send_ex round-trip on a connection whose peer writes `msg`
+ * (NULL: the peer hangs up without writing; a recv timeout of `timeout_ms`
+ * when > 0) and checks what comes back: an error or not, its code (NULL: any),
+ * whether it is local, and whether the handle outlived it. q_conn_send must
+ * return the same thing on a second, identical exchange. */
+static int send_origin_case(ray_poll_t *poll, const char *what,
+                            const uint8_t *msg, int64_t len, int timeout_ms,
+                            int want_err, const char *want_code,
+                            int want_local, int want_open) {
+  int failures = 0;
+  for (int pass = 0; pass < 2; pass++) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+      perror("send origin selftest: socketpair");
+      return 1;
+    }
+    pid_t pid = -1;
+    if (msg != NULL)
+      pid = fake_peer(sv, msg, len);
+    else if (timeout_ms <= 0)
+      close(sv[1]);
+    if (timeout_ms > 0) {
+      struct timeval tv = {.tv_sec = 0, .tv_usec = timeout_ms * 1000};
+      setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    }
+    int64_t id = q_conn_attach(poll, sv[0]);
+    if (id < 0) {
+      fprintf(stderr, "send origin selftest: %s: attach failed\n", what);
+      close(sv[0]);
+      if (msg == NULL && timeout_ms > 0)
+        close(sv[1]);
+      if (pid > 0)
+        waitpid(pid, NULL, 0);
+      return failures + 1;
+    }
+    ray_t *ask = ray_str("::", 2);
+    int local = -1;
+    alarm(30);
+    ray_t *r = pass == 0 ? q_conn_send_ex(poll, id, ask, &local)
+                         : q_conn_send(poll, id, ask);
+    alarm(0);
+    ray_release(ask);
+    int open = q_conn_is_handle(poll, id);
+    int is_err = r != NULL && RAY_IS_ERR(r);
+    const char *code = is_err ? ray_err_code(r) : "";
+    int bad = r == NULL || is_err != want_err || open != want_open ||
+              (want_code != NULL && strcmp(code, want_code) != 0) ||
+              (pass == 0 && local != want_local);
+    if (bad) {
+      fprintf(stderr,
+              "send origin selftest: %s (%s): error=%d code=%s local=%d "
+              "open=%d; want error=%d code=%s local=%d open=%d\n",
+              what, pass == 0 ? "q_conn_send_ex" : "q_conn_send", is_err,
+              code, local, open, want_err, want_code ? want_code : "*",
+              want_local, want_open);
+      failures++;
+    }
+    release_any(r);
+    q_conn_close(poll, id);
+    if (msg == NULL && timeout_ms > 0)
+      close(sv[1]);
+    if (pid > 0)
+      waitpid(pid, NULL, 0);
+  }
+  return failures;
+}
+
+/* Whether the frame `m` is in the form its case asked for: its header says
+ * compressed when `compress` is set, and a compressed body opens with the
+ * uncompressed size q_compress wrote (the body plus the header). Returns 1
+ * when it is not, so a case cannot pass on a frame never compressed. */
+static int check_frame_form(const uint8_t *m, int64_t body_len, int compress,
+                            const char *what) {
+  test_q_header_t h;
+  uint32_t size = 0;
+  memcpy(&h, m, sizeof h);
+  if (h.compressed != (compress ? 1 : 0)) {
+    fprintf(stderr,
+            "send origin selftest: %s: header compressed=%d, want %d\n", what,
+            h.compressed, compress ? 1 : 0);
+    return 1;
+  }
+  if (compress) {
+    memcpy(&size, m + sizeof h, sizeof size);
+    if (size != (uint32_t)(body_len + (int64_t)sizeof h)) {
+      fprintf(stderr,
+              "send origin selftest: %s: compressed size %u, want %lld\n",
+              what, (unsigned)size, (long long)(body_len + sizeof h));
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* --send-origin-selftest: q_conn_send_ex tells the peer's answer, an error
+ * included, from this module's own errors, whatever the error's code. The
+ * peers are forked fakes on a socketpair writing synthetic frames. */
+static int run_send_origin_selftest(void) {
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  ray_poll_t *poll = rt ? ray_poll_create() : NULL;
+  if (poll == NULL) {
+    fprintf(stderr, "send origin selftest: failed to create runtime/poll\n");
+    if (rt)
+      ray_runtime_destroy(rt);
+    return 1;
+  }
+  int failures = 0;
+  int64_t len = 0;
+  uint8_t *m;
+
+  /* the peer answers a value */
+  failures += send_origin_case(poll, "value", IDENTITY_REPLY,
+                               sizeof IDENTITY_REPLY, 0, 0, NULL, 0, 1);
+
+  /* the peer signals errors whose text is one of this module's codes */
+  static const char *const peer_codes[] = {"io", "timeout", "handle", "empty"};
+  for (size_t i = 0; i < sizeof peer_codes / sizeof *peer_codes; i++) {
+    uint8_t body[16] = {0x80};
+    size_t n = strlen(peer_codes[i]);
+    memcpy(body + 1, peer_codes[i], n + 1);
+    for (int compress = 0; compress < 2; compress++) {
+      m = test_message(2, body, (int64_t)n + 2, compress, NULL, 0,
+                       &len);
+      char what[64];
+      snprintf(what, sizeof what, "peer '%s%s", peer_codes[i],
+               compress ? ", compressed" : "");
+      if (m == NULL) {
+        failures++;
+        continue;
+      }
+      failures += check_frame_form(m, (int64_t)n + 2, compress, what);
+      failures += send_origin_case(poll, what, m, len, 0, 1, peer_codes[i], 0,
+                                   1);
+      free(m);
+    }
+  }
+
+  /* An error frame with no terminating NUL does not decode, plain or
+   * compressed: local. A compressed frame's text is not scanned for the NUL,
+   * so the decoder's refusal is what makes it local.
+   *
+   * A frame that is only the error type byte: plain, it does not decode and is
+   * local; compressed, the decoder reads it as a malformed error frame, and
+   * the classification takes the type byte, so it is the peer's answer. */
+  static const uint8_t unterminated[] = {0x80, 'i', 'o'};
+  static const uint8_t type_only[] = {0x80};
+  for (int compress = 0; compress < 2; compress++) {
+    char what[80];
+    snprintf(what, sizeof what, "unterminated error frame%s",
+             compress ? ", compressed" : "");
+    m = test_message(2, unterminated, sizeof unterminated, compress, NULL, 0,
+                     &len);
+    if (m == NULL) {
+      failures++;
+    } else {
+      failures += check_frame_form(m, sizeof unterminated, compress, what);
+      failures += send_origin_case(poll, what, m, len, 0, 1, NULL, 1, 1);
+    }
+    free(m);
+
+    snprintf(what, sizeof what, "type-only error frame%s",
+             compress ? ", compressed" : "");
+    m = test_message(2, type_only, sizeof type_only, compress, NULL, 0, &len);
+    if (m == NULL) {
+      failures++;
+    } else {
+      failures += check_frame_form(m, sizeof type_only, compress, what);
+      failures += send_origin_case(poll, what, m, len, 0, 1, NULL,
+                                   compress ? 0 : 1, 1);
+    }
+    free(m);
+  }
+
+  /* a long vector that claims 5 items and carries none: local */
+  static const uint8_t short_vec[] = {7, 0, 5, 0, 0, 0};
+  m = test_message(2, short_vec, sizeof short_vec, 0, NULL, 0,
+                   &len);
+  failures += m ? send_origin_case(poll, "truncated vector", m, len, 0, 1,
+                                   NULL, 1, 1)
+                : 1;
+  free(m);
+
+  /* an error frame with bytes after it does not decode: local */
+  static const uint8_t trailing[] = {0x80, 'i', 'o', 0, 1};
+  m = test_message(2, trailing, sizeof trailing, 0, NULL, 0,
+                   &len);
+  failures += m ? send_origin_case(poll, "error frame with trailing bytes", m,
+                                   len, 0, 1, NULL, 1, 1)
+                : 1;
+  free(m);
+
+  /* a RESPONSE with no body: local `empty` */
+  static const uint8_t empty_reply[] = {1, 2, 0, 0, 8, 0, 0, 0};
+  failures += send_origin_case(poll, "empty response", empty_reply,
+                               sizeof empty_reply, 0, 1, "empty", 1, 1);
+
+  /* the peer hangs up before it answers: local `io`, handle gone */
+  failures += send_origin_case(poll, "peer closed", NULL, 0, 0, 1, "io", 1, 0);
+
+  /* the peer never answers: local `timeout`, handle gone */
+  failures +=
+      send_origin_case(poll, "silent peer", NULL, 0, 200, 1, "timeout", 1, 0);
+
+  /* not a connection at all: local `handle`, *local written; NULL allowed */
+  ray_t *ask = ray_str("::", 2);
+  int local = -1;
+  ray_t *r = q_conn_send_ex(poll, 123456, ask, &local);
+  if (r == NULL || !RAY_IS_ERR(r) || strcmp(ray_err_code(r), "handle") != 0 ||
+      local != 1) {
+    fprintf(stderr, "send origin selftest: bad handle: local=%d\n", local);
+    failures++;
+  }
+  release_any(r);
+  r = q_conn_send_ex(poll, 123456, ask, NULL);
+  if (r == NULL || !RAY_IS_ERR(r) || strcmp(ray_err_code(r), "handle") != 0) {
+    fprintf(stderr, "send origin selftest: bad handle, NULL local\n");
+    failures++;
+  }
+  release_any(r);
+  r = q_conn_send_ex(NULL, 0, ask, &local);
+  if (r == NULL || !RAY_IS_ERR(r) || local != 1) {
+    fprintf(stderr, "send origin selftest: NULL poll: local=%d\n", local);
+    failures++;
+  }
+  release_any(r);
+  ray_release(ask);
+
+  ray_poll_destroy(poll);
+  ray_runtime_destroy(rt);
+  printf("send origin selftest: %s\n", failures ? "FAIL" : "ok");
+  return failures ? 1 : 0;
+}
+
 /* --frame-limit-selftest HOST PORT: a connection rayforce-q opened takes
  * frames up to 2 GiB and closes on a push it cannot decode. One the listener
  * at HOST:PORT accepted keeps 256 MiB and survives such a push. */
@@ -2690,6 +2924,187 @@ static int run_conn_identity_selftest(void) {
     waitpid(peer, NULL, 0);
   }
   printf("conn identity selftest: %s\n", failures ? "FAIL" : "ok");
+  return failures ? 1 : 0;
+}
+
+static int conn_gen_check(int ok, const char *what) {
+  if (!ok)
+    fprintf(stderr, "conn gen selftest: %s\n", what);
+  return ok ? 0 : 1;
+}
+
+/* (.qtest.gen handle) -> q_conn_gen of the handle, as an i64. Test-only: it
+ * lets a Rayfall hook read the generation the core gives its own connection,
+ * which no other Rayfall verb exposes. */
+static ray_t *tb_gen(ray_t *handle) {
+  if (handle == NULL || RAY_IS_ERR(handle) || handle->type != -RAY_I64)
+    return ray_error("type", ".qtest.gen: handle must be an i64");
+  ray_poll_t *poll = (ray_poll_t *)ray_runtime_get_poll();
+  return ray_i64((int64_t)q_conn_gen(poll, handle->i64));
+}
+
+static void tb_bind_gen(void) {
+  int64_t id = ray_sym_intern(".qtest.gen", 10);
+  ray_t *f = ray_fn_unary(".qtest.gen", RAY_FN_NONE, tb_gen);
+  ray_env_bind(id, f);
+  ray_env_bind_flat(id, f);
+  ray_release(f);
+}
+
+/* q_conn_gen tells a handle's connection from the next one the poll puts in
+ * the same slot: nonzero and distinct while each is open, 0 once it is gone
+ * (closed by the embedder or by the peer, or being torn down: the CLOSE hook
+ * reads 0), 0 for anything that is not a q connection, and the same for an
+ * inbound connection as for an attached one. An inbound connection has its
+ * generation from accept, so a pending handshake already has one, and
+ * q_conn_post refuses it until the handshake finishes. */
+static int run_conn_gen_selftest(void) {
+  int failures = 0;
+  int sv[2];
+  ray_poll_t *poll = NULL;
+  signal(SIGPIPE, SIG_IGN);
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  if (rt == NULL)
+    return 1;
+  q_env_register();
+  tb_bind_gen();
+  poll = ray_poll_create();
+  if (poll == NULL) {
+    ray_runtime_destroy(rt);
+    return 1;
+  }
+  ray_runtime_set_poll(poll);
+
+  failures += conn_gen_check(q_conn_gen(NULL, 0) == 0, "NULL poll gave a gen");
+  failures += conn_gen_check(q_conn_gen(poll, -1) == 0, "id -1 gave a gen");
+  failures += conn_gen_check(q_conn_gen(poll, INT64_MAX) == 0,
+                             "an id past the table gave a gen");
+
+  /* 1. attached, closed by the embedder, slot reused */
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+    failures++;
+    goto teardown;
+  }
+  int64_t a = q_conn_attach(poll, sv[0]);
+  uint64_t ga = q_conn_gen(poll, a);
+  failures += conn_gen_check(a >= 0 && ga != 0,
+                             "an attached connection has no gen");
+  failures += conn_gen_check(q_conn_gen(poll, a) == ga, "the gen changed");
+  q_conn_close(poll, a);
+  close(sv[1]);
+  failures += conn_gen_check(q_conn_gen(poll, a) == 0,
+                             "a closed connection kept its gen");
+
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+    failures++;
+    goto teardown;
+  }
+  int64_t b = q_conn_attach(poll, sv[0]);
+  uint64_t gb = q_conn_gen(poll, b);
+  failures += conn_gen_check(b == a,
+                             "the next connection did not reuse the slot");
+  failures += conn_gen_check(gb != 0 && gb != ga && gb > ga,
+                             "the slot's next occupant has the old gen");
+
+  /* 2. closed by the peer: the poll frees the slot, the gen reads 0 */
+  close(sv[1]);
+  for (int i = 0; i < 50 && q_conn_gen(poll, b) != 0; i++)
+    ray_poll_run_for(poll, 10);
+  failures += conn_gen_check(q_conn_gen(poll, b) == 0,
+                             "a connection the peer closed kept its gen");
+
+  /* 3. many cycles: every attach takes a larger gen than the one before, and
+   * each one reads 0 once closed, whichever slot and address it reuses */
+  uint64_t last = gb;
+  for (int i = 0; i < 64; i++) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
+      failures++;
+      goto teardown;
+    }
+    int64_t id = q_conn_attach(poll, sv[0]);
+    if (id < 0) {
+      close(sv[0]);
+      close(sv[1]);
+      failures++;
+      goto teardown;
+    }
+    uint64_t g = q_conn_gen(poll, id);
+    failures += conn_gen_check(g != 0 && g > last,
+                               "a new connection did not get a larger gen");
+    last = g;
+    q_conn_close(poll, id);
+    close(sv[1]);
+    failures += conn_gen_check(q_conn_gen(poll, id) == 0,
+                               "a cycled connection kept its gen");
+  }
+
+  /* 4. inbound: the listener's id has none, an accepted connection has one,
+   * the same one its OPEN hook sees, and 0 in its CLOSE hook (torn down) */
+  int port = free_tcp_port();
+  int64_t lid = q_serve(poll, port);
+  failures += conn_gen_check(lid >= 0, "cannot listen");
+  failures += conn_gen_check(q_conn_gen(poll, lid) == 0,
+                             "the listener has a gen");
+  eval_setup("(set ih -1)", NULL);
+  eval_setup("(set og -1)", NULL);
+  eval_setup("(set cg -1)", NULL);
+  eval_setup("(.q.on 'open (fn [h] (do (set ih h) (set og (.qtest.gen h)))))",
+             NULL);
+  eval_setup("(.q.on 'close (fn [h] (set cg (.qtest.gen h))))", NULL);
+
+  /* A handshake still pending: the connection has a gen (taken at accept),
+   * and q_conn_post refuses it, as it is not yet established. */
+  int pend = tcp_connect_local(port);
+  const uint8_t half[] = {'u'};
+  if (pend < 0 || send(pend, half, sizeof half, 0) != (ssize_t)sizeof half)
+    failures++;
+  pump_poll(poll, 100);
+  int64_t pid = -1;
+  for (int64_t id = 0; id < 64 && pid < 0; id++)
+    if (q_conn_gen(poll, id) != 0)
+      pid = id;
+  failures += conn_gen_check(pid >= 0,
+                             "a pending inbound connection has no gen");
+  if (pid >= 0) {
+    ray_t *msg = ray_i64(1);
+    ray_t *e = q_conn_post(poll, pid, msg);
+    failures += conn_gen_check(e != NULL && RAY_IS_ERR(e),
+                               "a pending connection took a post");
+    release_any(e);
+    ray_release(msg);
+  }
+  if (pend >= 0)
+    close(pend);
+  pump_poll(poll, 100);
+
+  const uint8_t login[] = {'u', 3, 0};
+  uint8_t buf[64];
+  int c = tcp_connect_local(port);
+  if (c < 0 || send(c, login, sizeof login, 0) != (ssize_t)sizeof login)
+    failures++;
+  pump_poll(poll, 100);
+  drain_now(c, buf, sizeof buf);
+  int64_t ih = eval_i64("ih");
+  uint64_t gi = q_conn_gen(poll, ih);
+  failures += conn_gen_check(ih >= 0 && gi != 0 && gi > last,
+                             "an inbound connection has no fresh gen");
+  failures += conn_gen_check(eval_i64("og") == (int64_t)gi,
+                             "the OPEN hook saw another gen");
+  close(c);
+  for (int i = 0; i < 50 && q_conn_gen(poll, ih) != 0; i++)
+    ray_poll_run_for(poll, 10);
+  failures += conn_gen_check(q_conn_gen(poll, ih) == 0,
+                             "a closed inbound connection kept its gen");
+  failures += conn_gen_check(eval_i64("cg") == 0,
+                             "the CLOSE hook saw a live gen");
+  q_hook_set(Q_HOOK_OPEN, NULL);
+  q_hook_set(Q_HOOK_CLOSE, NULL);
+
+teardown:
+  ray_poll_destroy(poll);
+  ray_runtime_set_poll(NULL);
+  ray_runtime_destroy(rt);
+  printf("conn gen selftest: %s\n", failures ? "FAIL" : "ok");
   return failures ? 1 : 0;
 }
 
@@ -3771,6 +4186,8 @@ int main(int argc, char **argv) {
   }
   if (argc >= 2 && strcmp(argv[1], "--partial-send-selftest") == 0)
     return run_partial_send_selftest();
+  if (argc >= 2 && strcmp(argv[1], "--conn-gen-selftest") == 0)
+    return run_conn_gen_selftest();
   if (argc >= 2 && strcmp(argv[1], "--conn-identity-selftest") == 0)
     return run_conn_identity_selftest();
   /* argv[2]: 1 when the core declares ray_env_isolate_begin, else 0 */
@@ -3802,6 +4219,8 @@ int main(int argc, char **argv) {
 
   if (argc >= 2 && strcmp(argv[1], "--exchange-selftest") == 0)
     return run_exchange_selftest();
+  if (argc >= 2 && strcmp(argv[1], "--send-origin-selftest") == 0)
+    return run_send_origin_selftest();
 
   if (argc >= 2 && strcmp(argv[1], "--journal-bound-selftest") == 0)
     return run_journal_bound_selftest();

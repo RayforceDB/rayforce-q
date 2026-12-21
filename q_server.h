@@ -164,8 +164,43 @@ int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags);
  * may be a RAY_ERROR from the peer or a local io/handle error. When the
  * budget inherited at attach time runs out first, the connection is closed
  * (a late RESPONSE must not be taken for the next request's reply) and a
- * `timeout` error is returned; the handle is then no longer open. */
+ * `timeout` error is returned; the handle is then no longer open. The code
+ * alone does not say whether an error is the peer's or local: use
+ * q_conn_send_ex for that. */
 ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg);
+
+/* As q_conn_send, and says where an error came from, which the error's code
+ * cannot: a q peer can signal any text, `'io`, `'timeout` and `'handle`
+ * included, and its error arrives as a RAY_ERROR with that text as code and
+ * message. The result, codes, messages and ownership are exactly
+ * q_conn_send's; `local` may be NULL, which makes this q_conn_send.
+ *
+ * When `local` is not NULL, *local is always written:
+ *   0  the result is what the peer answered: a value, or the error the peer
+ *      signalled. The exchange completed and the connection stays open.
+ *   1  the result is an error of this module's own: the exchange was refused
+ *      or failed. That covers `handle` (not an open connection), `io` for a
+ *      nested sync send on a busy handle, an encode failure, a failed or
+ *      timed-out write or wait, a connection closed before its RESPONSE
+ *      (including one closed by a frame dispatched while waiting), a failed
+ *      recv, and a RESPONSE that was empty or did not decode. After the
+ *      write has failed, a timeout, or a close, the handle is no longer
+ *      open; check q_conn_is_handle rather than infer it from the code.
+ * A local error never comes from the peer's text, so a binding can map
+ * local errors to its own I/O kind and pass peer errors through as the
+ * peer's, whatever their code. The local codes are unchanged (`handle`,
+ * `io`, `send`, `timeout`, `empty`, `q client: malformed response`); rely
+ * on *local, not on the code or on the message text.
+ *
+ * Limit: for a compressed RESPONSE, the classification ignores the error text
+ * and looks only at the error type byte, which is the first decoded byte.
+ * The decoder does not ignore it: it still checks the text. So a compressed
+ * body that is only the error type byte decodes to the decoder's "malformed
+ * error frame" error and is reported with *local 0, as the peer's answer,
+ * where the same body uncompressed is reported with *local 1. A compressed
+ * error whose text does not decode (for example, one with no terminating NUL)
+ * is refused by the decoder and is reported with *local 1. */
+ray_t *q_conn_send_ex(ray_poll_t *poll, int64_t id, ray_t *msg, int *local);
 
 /* Send `msg` as a q ASYNC frame on an open connection, inbound or outbound,
  * and return at once: the frame is written straight away when the socket takes
@@ -181,6 +216,27 @@ ray_t *q_conn_post(ray_poll_t *poll, int64_t id, ray_t *msg);
 
 /* Check whether `id` identifies an open Q connection owned by this module. */
 int q_conn_is_handle(ray_poll_t *poll, int64_t id);
+
+/* The generation of the open q connection in slot `id`, inbound or attached,
+ * or 0 when q_conn_is_handle(poll, id) is false: a NULL poll, a free slot,
+ * the listener's id, another module's selector, a connection being torn down.
+ *
+ * A selector id is a slot the poll gives to the next connection once this one
+ * closes, and that connection may get the old one's address from malloc too.
+ * The process-wide counter starts at 1. Until the 64-bit counter wraps,
+ * generations are nonzero and distinct. Reject zero and do not rely on
+ * uniqueness across wrap. A binding
+ * that keeps a handle reads its generation once, right after q_conn_attach
+ * (for an inbound one, in the OPEN hook, with q_conn_current), and before each
+ * q_conn_send, q_conn_post or q_conn_close checks that q_conn_gen still
+ * returns it. Any other value means its connection is gone and `id` is free
+ * or names an unrelated one. An inbound connection takes its generation when
+ * it is accepted, so one whose handshake is still pending has a nonzero one
+ * already; q_conn_post refuses it until the handshake finishes, and the OPEN
+ * hook is the first place a binding sees its id. Call it on the poll's
+ * thread, as the calls it guards; a cheap lookup, no allocation, no error
+ * object. */
+uint64_t q_conn_gen(ray_poll_t *poll, int64_t id);
 
 /* A table, one row per open established inbound connection (a connection
  * whose handshake has not finished, an attached outbound one and one being
