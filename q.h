@@ -53,7 +53,19 @@
 #endif
 #endif
 
-/* q_connect failure codes, returned in place of a connection fd. */
+/* q_connect failure codes, returned in place of a connection fd. On these
+ * two errno says why:
+ *
+ *   Q_ERR_SOCKET   EINVAL for a NULL or empty host or a port outside
+ *                  1..65535; the socket or connect error otherwise (with a
+ *                  timeout too, e.g. ECONNREFUSED); for a host that does not
+ *                  resolve, 0, and q_connect_gai_error() holds the reason
+ *                  (with EAI_SYSTEM, errno holds the cause)
+ *   Q_ERR_TIMEOUT  ETIMEDOUT
+ *
+ * If all addresses fail, a timeout on any address takes precedence
+ * (Q_ERR_TIMEOUT, ETIMEDOUT). Otherwise errno names the last connect
+ * failure, or the last socket failure if no socket could be opened. */
 #define Q_ERR_SOCKET (-1)    /* could not open/connect the TCP socket    */
 #define Q_ERR_HANDSHAKE (-2) /* socket connected but handshake/auth failed */
 #define Q_ERR_TIMEOUT (-3)   /* connect timed out                        */
@@ -85,6 +97,12 @@ int q_connect(const char *host, int port, const char *user,
  * lacks or rejects keeps its system default. */
 int q_connect_opts(const char *host, int port, const char *user,
                    const char *password, int timeout_ms, int keepalive_ms);
+
+/* The getaddrinfo code (EAI_*, for gai_strerror) that made the calling
+ * thread's latest q_connect or q_connect_opts return Q_ERR_SOCKET because
+ * the host did not resolve; 0 when that call failed some other way, succeeded,
+ * or never ran on this thread. */
+int q_connect_gai_error(void);
 
 /* Close a connection fd. Returns 0 on success, -1 on an invalid fd. */
 int q_close(int fd);
