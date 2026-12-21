@@ -65,6 +65,22 @@
 #endif
 #endif
 
+/* Q_HAVE_LISTENER_PORT: 1 when the core's ray_sock_listen_at takes port 0
+ * (core #2646, 58479957, first released in v3.6.0), so q_serve_at may ask the
+ * kernel for a free port. No macro marks that change. RAY_POLL_LISTENER_AUTH_API
+ * (core #2821) landed after it, so a core that defines it stands in; v3.6.0
+ * itself and a dev core between #2646 and #2821 get 0 (port 0 refused, as
+ * before) unless you define Q_HAVE_LISTENER_PORT 1 before including
+ * q_server.h. Do not define it 1 for an older core: its listen does not
+ * handle port 0 on every OS. */
+#ifndef Q_HAVE_LISTENER_PORT
+#ifdef RAY_POLL_LISTENER_AUTH_API
+#define Q_HAVE_LISTENER_PORT 1
+#else
+#define Q_HAVE_LISTENER_PORT 0
+#endif
+#endif
+
 /* Register a Q-protocol listener on `poll`, bound to TCP `port`. Returns the
  * poll selector id (>= 0) on success, or -1 on failure. If the poll was put in
  * restricted mode with ray_poll_set_restricted(), each accepted connection
@@ -81,8 +97,25 @@ int q_journal_size_ok(int64_t size);
 /* As q_serve, but bound to one IPv4 address (e.g. "127.0.0.1"). A NULL or
  * empty host is q_serve's wildcard bind; a host that is not an IPv4 address
  * fails (-1) rather than widening to all interfaces. Callers exposed to
- * untrusted networks should pass an explicit address. */
+ * untrusted networks should pass an explicit address.
+ *
+ * Port: 1..65535, or 0 with Q_HAVE_LISTENER_PORT for a free port the kernel
+ * picks (q_serve_port reads it back); 0 is refused (-1) on an older core.
+ * Every listener on a poll shares the poll's password and role
+ * (ray_poll_auth_set, ray_poll_set_restricted): a per-listener setting
+ * (ray_poll_listener_auth_set) does not apply to q listeners yet, and the
+ * core refuses one for a q listener's id. */
 int64_t q_serve_at(ray_poll_t *poll, const char *host, int port);
+
+/* The TCP port the q listener `id` (what q_serve or q_serve_at returned) is
+ * bound to, or -1 when `id` is not a q listener of `poll` (never was, or was
+ * closed). Works on every supported core, also for a fixed port. Stop a
+ * listener with ray_poll_deregister(poll, id): its port is free again and the
+ * connections it accepted stay open. Ids are reused: one kept past its
+ * listener's close may name a later listener. Call from the poll's thread.
+ * The core's ray_poll_listener_port answers -1 for a q listener: it is not
+ * given the core's listener mark while it ignores per-listener auth. */
+int q_serve_port(ray_poll_t *poll, int64_t id);
 
 /* ===== Outbound connections =====
  *
@@ -131,8 +164,43 @@ int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags);
  * may be a RAY_ERROR from the peer or a local io/handle error. When the
  * budget inherited at attach time runs out first, the connection is closed
  * (a late RESPONSE must not be taken for the next request's reply) and a
- * `timeout` error is returned; the handle is then no longer open. */
+ * `timeout` error is returned; the handle is then no longer open. The code
+ * alone does not say whether an error is the peer's or local: use
+ * q_conn_send_ex for that. */
 ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg);
+
+/* As q_conn_send, and says where an error came from, which the error's code
+ * cannot: a q peer can signal any text, `'io`, `'timeout` and `'handle`
+ * included, and its error arrives as a RAY_ERROR with that text as code and
+ * message. The result, codes, messages and ownership are exactly
+ * q_conn_send's; `local` may be NULL, which makes this q_conn_send.
+ *
+ * When `local` is not NULL, *local is always written:
+ *   0  the result is what the peer answered: a value, or the error the peer
+ *      signalled. The exchange completed and the connection stays open.
+ *   1  the result is an error of this module's own: the exchange was refused
+ *      or failed. That covers `handle` (not an open connection), `io` for a
+ *      nested sync send on a busy handle, an encode failure, a failed or
+ *      timed-out write or wait, a connection closed before its RESPONSE
+ *      (including one closed by a frame dispatched while waiting), a failed
+ *      recv, and a RESPONSE that was empty or did not decode. After the
+ *      write has failed, a timeout, or a close, the handle is no longer
+ *      open; check q_conn_is_handle rather than infer it from the code.
+ * A local error never comes from the peer's text, so a binding can map
+ * local errors to its own I/O kind and pass peer errors through as the
+ * peer's, whatever their code. The local codes are unchanged (`handle`,
+ * `io`, `send`, `timeout`, `empty`, `q client: malformed response`); rely
+ * on *local, not on the code or on the message text.
+ *
+ * Limit: for a compressed RESPONSE, the classification ignores the error text
+ * and looks only at the error type byte, which is the first decoded byte.
+ * The decoder does not ignore it: it still checks the text. So a compressed
+ * body that is only the error type byte decodes to the decoder's "malformed
+ * error frame" error and is reported with *local 0, as the peer's answer,
+ * where the same body uncompressed is reported with *local 1. A compressed
+ * error whose text does not decode (for example, one with no terminating NUL)
+ * is refused by the decoder and is reported with *local 1. */
+ray_t *q_conn_send_ex(ray_poll_t *poll, int64_t id, ray_t *msg, int *local);
 
 /* Send `msg` as a q ASYNC frame on an open connection, inbound or outbound,
  * and return at once: the frame is written straight away when the socket takes
@@ -148,6 +216,27 @@ ray_t *q_conn_post(ray_poll_t *poll, int64_t id, ray_t *msg);
 
 /* Check whether `id` identifies an open Q connection owned by this module. */
 int q_conn_is_handle(ray_poll_t *poll, int64_t id);
+
+/* The generation of the open q connection in slot `id`, inbound or attached,
+ * or 0 when q_conn_is_handle(poll, id) is false: a NULL poll, a free slot,
+ * the listener's id, another module's selector, a connection being torn down.
+ *
+ * A selector id is a slot the poll gives to the next connection once this one
+ * closes, and that connection may get the old one's address from malloc too.
+ * The process-wide counter starts at 1. Until the 64-bit counter wraps,
+ * generations are nonzero and distinct. Reject zero and do not rely on
+ * uniqueness across wrap. A binding
+ * that keeps a handle reads its generation once, right after q_conn_attach
+ * (for an inbound one, in the OPEN hook, with q_conn_current), and before each
+ * q_conn_send, q_conn_post or q_conn_close checks that q_conn_gen still
+ * returns it. Any other value means its connection is gone and `id` is free
+ * or names an unrelated one. An inbound connection takes its generation when
+ * it is accepted, so one whose handshake is still pending has a nonzero one
+ * already; q_conn_post refuses it until the handshake finishes, and the OPEN
+ * hook is the first place a binding sees its id. Call it on the poll's
+ * thread, as the calls it guards; a cheap lookup, no allocation, no error
+ * object. */
+uint64_t q_conn_gen(ray_poll_t *poll, int64_t id);
 
 /* A table, one row per open established inbound connection (a connection
  * whose handshake has not finished, an attached outbound one and one being

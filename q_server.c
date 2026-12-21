@@ -138,24 +138,28 @@ typedef struct {
 /* A selector id is a slot the poll hands to the next connection, and a freed
  * q_conn_t's address can come back from malloc, so neither says that the
  * connection a handler started on is still the one in the slot. Every
- * connection takes a generation from this counter when it is created. */
+ * connection takes a generation from this counter when it is created;
+ * q_conn_gen hands it to embedders, which read 0 as "not a connection". */
 static uint64_t q_conn_gen_next = 1;
 
 /* Per-connection rx state. `hdr` carries the current frame's header between
  * the header and body reads; `cap` accumulates the last byte seen during the
  * NUL-terminated handshake (the capability byte sits just before the NUL).
  *
- * The sync_* triple is the outbound side's round-trip slot: q_conn_send parks
- * on the connection and the rx machine deposits the RESPONSE frame here. */
+ * The sync_* fields are the outbound side's round-trip slot: q_conn_send parks
+ * on the connection and the rx machine deposits the RESPONSE frame here, with
+ * sync_local saying whether it is the peer's answer or this module's error
+ * about a RESPONSE it could not use (q_conn_send_ex reports it). */
 typedef struct {
   uint32_t magic;
-  uint64_t gen; /* never reused: tells this connection from the one that takes its slot */
+  uint64_t gen; /* not reused before counter wrap: tells this connection from the one that takes its slot */
   q_header_t hdr;
   uint8_t cap;
   uint8_t hs[Q_MAX_HANDSHAKE]; /* login and capability, before the NUL */
   int hs_len;
   uint8_t sync_waiting; /* a q_conn_send is parked on this connection */
   uint8_t sync_ready;   /* its RESPONSE has been deposited below      */
+  uint8_t sync_local;   /* sync_resp is our error, not the peer's answer */
   uint8_t outbound;     /* q_conn_attach client side; may receive RESPONSE */
   uint8_t restricted;   /* reject source and restrict peer expressions     */
   uint8_t established;  /* handshake done: frames flow, posts are allowed  */
@@ -400,6 +404,47 @@ static ray_t *q_source_refused(void) {
   return ray_error("access", "source text disabled on restricted q connection");
 }
 
+/* The answer to request text that holds a NUL byte, or NULL when `req` is not
+ * such a string. The parser takes the text as a C string, which ends at the
+ * first NUL, so what ran was a prefix of what was sent: "(+ 1 2)\0(+ 5 5)"
+ * answered 3. q refuses such text (`'char`) rather than run part of it. The
+ * error is the one any other source the parser cannot take gets, so a client
+ * that handles a bad expression handles this. Every path that evaluates
+ * request text asks first, so a hook and the journal see the text, and with
+ * it the replay, only when it is whole. */
+static ray_t *q_nul_refused(ray_t *req) {
+  if (req == NULL || RAY_IS_ERR(req) || req->type != -RAY_STR)
+    return NULL;
+  size_t len = ray_str_len(req);
+  if (len == 0 || memchr(ray_str_ptr(req), '\0', len) == NULL)
+    return NULL;
+  return ray_error("parse", "request text contains a NUL byte");
+}
+
+/* Copy up to `n` bytes of `src` into `dst` (capacity `cap`, NUL-terminated)
+ * as printable text: control characters, DEL, non-ASCII bytes, `\` and `"` are
+ * escaped, so peer-controlled bytes never reach the log raw. Output is
+ * bounded by `cap`; a NULL `src` yields "". */
+static void q_log_escape(char *dst, size_t cap, const char *src, size_t n) {
+  size_t o = 0;
+  for (size_t i = 0; src != NULL && i < n && o + 5 <= cap; i++) {
+    unsigned char c = (unsigned char)src[i];
+    if (c == '\n')
+      o += (size_t)snprintf(dst + o, cap - o, "\\n");
+    else if (c == '\r')
+      o += (size_t)snprintf(dst + o, cap - o, "\\r");
+    else if (c == '\t')
+      o += (size_t)snprintf(dst + o, cap - o, "\\t");
+    else if (c == '\\' || c == '"')
+      o += (size_t)snprintf(dst + o, cap - o, "\\%c", c);
+    else if (c < 0x20 || c >= 0x7f)
+      o += (size_t)snprintf(dst + o, cap - o, "\\x%02x", c);
+    else
+      dst[o++] = (char)c;
+  }
+  dst[o < cap ? o : cap - 1] = '\0';
+}
+
 /* `.q.dispatch_sync`: what a sync q request means. With a `.q.on 'sync` hook
  * installed the hook answers it; otherwise it is evaluated by default. A
  * sync request that is journaled while a hook is installed is journaled as a
@@ -420,6 +465,9 @@ ray_t *q_dispatch_sync(ray_t *req) {
     return ray_error("q server: malformed request", NULL);
   if (req->type == -RAY_STR && ray_eval_get_restricted())
     return q_source_refused();
+  ray_t *nul = q_nul_refused(req);
+  if (nul != NULL)
+    return nul;
   ray_t *hook = q_hooks[Q_HOOK_SYNC];
   return hook != NULL ? q_hook_apply(hook, req) : q_eval_default(req);
 }
@@ -895,7 +943,9 @@ static int64_t q_send_fn(int64_t fd, uint8_t *buf, int64_t len) {
 static int q_test_fail_tail_alloc;
 void q_test_fail_next_tail_alloc(void) { q_test_fail_tail_alloc = 1; }
 
-enum { Q_QUEUE_CONNECTION_LOST = -2 };
+/* A frame cannot be queued: it is over the cap. Nothing of it was written, and
+ * the connection is as it was. */
+enum { Q_QUEUE_TOO_LARGE = -3, Q_QUEUE_CONNECTION_LOST = -2 };
 
 static int q_queue_frame(ray_poll_t *poll, ray_selector_t *sel, uint8_t *buf,
                          int64_t len) {
@@ -913,6 +963,15 @@ static int q_queue_frame(ray_poll_t *poll, ray_selector_t *sel, uint8_t *buf,
    * as it was. A hard send error always means the connection is dead. */
   int64_t sent = 0;
   int64_t id = sel->id;
+  /* A frame over the cap could only be written when the socket happens to
+   * take enough of it at once, and otherwise would fail on its tail with half
+   * of it on the wire. Whether it goes out must not depend on the socket, so
+   * it is refused whole, before a byte is written. `len` is the frame as sent,
+   * header included, and replies are not compressed. */
+  if (len > Q_MAX_BODY) {
+    free(buf);
+    return Q_QUEUE_TOO_LARGE;
+  }
   if (sel->tx.buf == NULL) {
     while (sent < len) {
       int64_t n = q_send_fn(sel->fd, buf + sent, len - sent);
@@ -1017,6 +1076,22 @@ static int q_send_result(ray_poll_t *poll, ray_selector_t *sel, ray_t *result,
     if (rc < 0)
       return -1;
   }
+  buf[1] = Q_MSG_RESPONSE;
+  int64_t frame_len = len;
+  int rc = q_queue_frame(poll, sel, buf, len);
+  if (rc != Q_QUEUE_TOO_LARGE)
+    return rc;
+  /* The reply is over the cap: the caller gets an error for its request, in
+   * place of the reply, and the connection stays usable. */
+  ray_t *e =
+      ray_error("limit", "reply of %lld bytes exceeds the %lld-byte limit",
+                (long long)frame_len, (long long)Q_MAX_BODY);
+  buf = NULL;
+  len = 0;
+  int erc = q_encode(e, &buf, &len, err, sizeof err);
+  q_release_any(e);
+  if (erc < 0)
+    return -1;
   buf[1] = Q_MSG_RESPONSE;
   return q_queue_frame(poll, sel, buf, len);
 }
@@ -1170,6 +1245,7 @@ static ray_t *q_read_header(ray_poll_t *poll, ray_selector_t *sel) {
     }
     if (cd->sync_waiting && !cd->sync_ready) {
       cd->sync_resp = ray_error("empty", "q: empty response body");
+      cd->sync_local = 1;
       cd->sync_ready = 1;
     }
     ray_poll_rx_request(poll, sel, (int64_t)sizeof(q_header_t));
@@ -1358,6 +1434,20 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   uint32_t size_uncompressed = 0;
   if (hdr.compressed && cd->rx_body_len >= 4)
     memcpy(&size_uncompressed, cd->rx_body, sizeof size_uncompressed);
+  /* Whether the body is a q error frame (type byte 0x80), so that an error
+   * value decoded from a RESPONSE is known to be the peer's own error and not
+   * the decoder's complaint about a malformed body. A compressed body opens
+   * with its 4-byte size and a flag byte whose low bit is clear in any frame
+   * q_decode accepts (no earlier byte to copy from), so its first decoded
+   * byte is the body's sixth. An uncompressed error frame also needs the NUL
+   * that ends its text, else the decoder reports it malformed. A compressed
+   * one is not scanned for it: rare enough to take as the peer's. */
+  int err_frame;
+  if (!hdr.compressed)
+    err_frame = cd->rx_body_len > 1 && cd->rx_body[0] == 0x80 &&
+                memchr(cd->rx_body + 1, 0, (size_t)(cd->rx_body_len - 1));
+  else
+    err_frame = cd->rx_body_len > 5 && cd->rx_body[5] == 0x80;
   free(cd->rx_body);
   cd->rx_body = NULL;
   cd->rx_body_len = 0;
@@ -1370,11 +1460,13 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   /* A RESPONSE belongs to the q_conn_send parked on this connection — it is
    * data, not something to evaluate. */
   if (hdr.msgtype == Q_MSG_RESPONSE) {
-    if (req == NULL)
+    int undecoded = req == NULL;
+    if (undecoded)
       req = ray_error("q client: malformed response", "%s",
                       err[0] ? err : "decode failed");
     if (cd->sync_waiting && !cd->sync_ready) {
       cd->sync_resp = req;
+      cd->sync_local = undecoded || (RAY_IS_ERR(req) && !err_frame);
       cd->sync_ready = 1;
     } else {
       fprintf(stderr, "q: unsolicited response frame dropped\n");
@@ -1430,8 +1522,18 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   /* Source text is a much wider authority than a subscriber or restricted
    * listener needs. Refuse it before hooks and before the WAL: replay must
    * never turn a request rejected live into executable input. */
-  if (cd->restricted && req && !RAY_IS_ERR(req) && req->type == -RAY_STR)
+  /* The head of a refused string is kept for the async log line below, once
+   * req is released: it is what tells a refusal from a hook error. */
+  char refused[64 * 4 + 1] = "";
+  int source_refused = 0;
+  if (cd->restricted && req && !RAY_IS_ERR(req) && req->type == -RAY_STR) {
     result = q_source_refused();
+    source_refused = 1;
+    size_t n = ray_str_len(req);
+    q_log_escape(refused, sizeof refused, ray_str_ptr(req), n < 64 ? n : 64);
+  }
+  if (result == NULL)
+    result = q_nul_refused(req); /* before a hook and the WAL, as above */
   if (result == NULL && req && hdr.msgtype == Q_MSG_SYNC)
     result = q_journal_request(req); /* io/limit error => do not evaluate */
   if (result == NULL) {
@@ -1468,7 +1570,27 @@ static ray_t *q_read_body(ray_poll_t *poll, ray_selector_t *sel) {
   } else if (result != NULL && RAY_IS_ERR(result)) {
     /* Async has no reply channel, so an error here would vanish silently —
      * the one place an operator could learn a push handler is broken. */
-    fprintf(stderr, "q: async message raised an error\n");
+    char msg[128 * 4 + 1];
+    char raised[256];
+    const char *detail = ray_error_msg();
+    /* A raise leaves its value in a separate slot, not here. Only a frame
+     * that was evaluated owns it: otherwise the slot holds an earlier
+     * request's raise (as in q_send_result). */
+    if (evaluated && Q_HAVE_RAISE(ray_raise_render) &&
+        ray_raise_render(raised, sizeof raised))
+      detail = raised;
+    const char *code = ray_err_code(result);
+    q_log_escape(msg, sizeof msg, detail, detail ? strnlen(detail, 128) : 0);
+    if (source_refused)
+      fprintf(stderr,
+              "q: async message raised an error (handle=%lld code=%s "
+              "msg=\"%s\" text=\"%s\")\n",
+              (long long)id, code ? code : "error", msg, refused);
+    else
+      fprintf(stderr,
+              "q: async message raised an error (handle=%lld code=%s "
+              "msg=\"%s\")\n",
+              (long long)id, code ? code : "error", msg);
   }
   if (result)
     q_release_any(result);
@@ -1547,10 +1669,17 @@ static void q_on_close(ray_poll_t *poll, ray_selector_t *sel) {
 int64_t q_serve_at(ray_poll_t *poll, const char *host, int port) {
   if (poll == NULL)
     return -1;
+#if Q_HAVE_LISTENER_PORT
+  if (port < 0 || port > 65535) {
+    fprintf(stderr, "q: invalid port %d (expected 0..65535)\n", port);
+    return -1;
+  }
+#else
   if (port < 1 || port > 65535) {
     fprintf(stderr, "q: invalid port %d (expected 1..65535)\n", port);
     return -1;
   }
+#endif
   int bound = host != NULL && *host != '\0';
   /* A NULL or empty host is the wildcard; a host that is not an IPv4 address
    * fails the bind loudly, never falling back to all interfaces. */
@@ -1577,6 +1706,12 @@ int64_t q_serve_at(ray_poll_t *poll, const char *host, int port) {
     return -1;
   }
   q_hooks_anchor(poll);
+  /* Port 0 asked the kernel for one: log the port it gave. */
+  if (port == 0) {
+    int got = q_serve_port(poll, id);
+    if (got > 0)
+      port = got;
+  }
   if (bound)
     fprintf(stderr, "q: listening on %s:%d (Rayfall over the Q wire)\n", host,
             port);
@@ -1587,6 +1722,30 @@ int64_t q_serve_at(ray_poll_t *poll, const char *host, int port) {
 
 int64_t q_serve(ray_poll_t *poll, int port) {
   return q_serve_at(poll, NULL, port);
+}
+
+/* The listener is deliberately not given the core's listener mark
+ * (sel->listener, core #2646): with it, ray_poll_listener_auth_set would
+ * accept this id and report success although q_accept does not read a
+ * per-listener password or role. The close callback tells a q listener from
+ * a q connection, or another wire's selector, that has the id now. */
+int q_serve_port(ray_poll_t *poll, int64_t id) {
+  if (poll == NULL || id < 0)
+    return -1;
+  ray_selector_t *sel = ray_poll_get(poll, id);
+  if (sel == NULL || sel->type != RAY_SEL_SOCKET ||
+      sel->close_fn != q_close_listener)
+    return -1;
+  struct sockaddr_storage ss;
+  socklen_t len = (socklen_t)sizeof ss;
+  memset(&ss, 0, sizeof ss);
+  if (getsockname((int)sel->fd, (struct sockaddr *)&ss, &len) != 0)
+    return -1;
+  if (ss.ss_family == AF_INET)
+    return (int)ntohs(((struct sockaddr_in *)&ss)->sin_port);
+  if (ss.ss_family == AF_INET6)
+    return (int)ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
+  return -1;
 }
 
 /* ===================== Outbound connections ===============================
@@ -1765,6 +1924,14 @@ int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags) {
 }
 
 ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
+  return q_conn_send_ex(poll, id, msg, NULL);
+}
+
+ray_t *q_conn_send_ex(ray_poll_t *poll, int64_t id, ray_t *msg, int *local) {
+  /* Every return below is this module's own error except the one that hands
+   * over a deposited RESPONSE, which says for itself. */
+  if (local != NULL)
+    *local = 1;
   ray_selector_t *sel = poll ? ray_poll_get(poll, id) : NULL;
   if (sel == NULL || sel->close_fn != q_on_close || sel->data == NULL ||
       ((q_conn_t *)sel->data)->magic != Q_CONN_MAGIC ||
@@ -1798,6 +1965,7 @@ ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
   uint64_t gen = cd->gen;
   cd->sync_waiting = 1;
   cd->sync_ready = 0;
+  cd->sync_local = 0;
   cd->sync_resp = NULL;
 
   /* The socket's recv timeout is the whole round-trip's budget, as it is on
@@ -1814,9 +1982,13 @@ ray_t *q_conn_send(ray_poll_t *poll, int64_t id, ray_t *msg) {
       return ray_error("io", "q: connection closed");
     if (cd->sync_ready) {
       ray_t *result = cd->sync_resp;
+      int resp_local = cd->sync_local || result == NULL;
       cd->sync_resp = NULL;
       cd->sync_ready = 0;
+      cd->sync_local = 0;
       cd->sync_waiting = 0;
+      if (local != NULL)
+        *local = resp_local;
       return result ? result : ray_error("io", "q: bad response");
     }
     if (rc < 0)
@@ -1861,6 +2033,11 @@ ray_t *q_conn_post(ray_poll_t *poll, int64_t id, ray_t *msg) {
    * publisher. */
   int queued = q_queue_frame(poll, sel, buf, len);
   if (queued < 0) {
+    if (queued == Q_QUEUE_TOO_LARGE)
+      return ray_error("limit",
+                       "q: frame of %lld bytes exceeds the %lld-byte "
+                       "limit; not sent",
+                       (long long)len, (long long)Q_MAX_BODY);
     if (queued == Q_QUEUE_CONNECTION_LOST)
       return ray_error("io", "q: post failed; connection closed");
     if (!q_conn_is_handle(poll, id))
@@ -1950,6 +2127,12 @@ int q_conn_is_handle(ray_poll_t *poll, int64_t id) {
   return sel != NULL && sel->close_fn == q_on_close && sel->data != NULL &&
          ((q_conn_t *)sel->data)->magic == Q_CONN_MAGIC &&
          !((q_conn_t *)sel->data)->closing;
+}
+
+uint64_t q_conn_gen(ray_poll_t *poll, int64_t id) {
+  if (!q_conn_is_handle(poll, id))
+    return 0;
+  return ((const q_conn_t *)ray_poll_get(poll, id)->data)->gen;
 }
 
 void q_conn_close(ray_poll_t *poll, int64_t id) {
