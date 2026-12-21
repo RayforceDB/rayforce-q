@@ -34,8 +34,10 @@ CC ?= cc
 CFLAGS  = -std=c17 -O2 -fPIC -I$(ROOT) -I$(CORE)/include -I$(CORE)/src \
           -Wno-unused-function
 ifeq ($(UNAME_S),Linux)
+  DEAD_STRIP = -Wl,--gc-sections
   LIBS = -lm -lpthread
 else
+  DEAD_STRIP = -Wl,-dead_strip
   LIBS = -lm
 endif
 
@@ -43,7 +45,7 @@ endif
 # (q_server.c), and the shipped `.q.*` verb glue (embed/rayforce_q.c)
 DRIVER_SRCS = q.c q_server.c embed/rayforce_q.c test/driver.c
 
-FMT_SRCS = q.c q.h q_server.c q_server.h embed/rayforce_q.c test/driver.c
+FMT_SRCS = q.c q.h q_server.c q_server.h embed/rayforce_q.c test/driver.c test/connect_errno.c
 
 pull_core:
 	@rm -rf $(CORE)
@@ -71,7 +73,16 @@ check-core-ref:
 
 .PHONY: check-core-ref
 
+# Discard the unused codec so this test only needs core headers.
+.PHONY: check-connect
+check-connect:
+	@mkdir -p test/tmp
+	@$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $(DEAD_STRIP) \
+		-o test/tmp/connect_errno test/connect_errno.c
+	@./test/tmp/connect_errno
+
 test: pull_core
+	@$(MAKE) check-connect
 	@echo "🔨 Building librayforce.a..."
 	@$(MAKE) -C $(CORE) lib
 	@echo "🔧 Building test/driver (client + --serve)..."
@@ -83,6 +94,7 @@ test: pull_core
 recheck:
 	@test -f $(CORE)/librayforce.a || { echo "no core build — run 'make test' first" >&2; exit 1; }
 	@test ! -d $(CORE)/src/q || { echo "core was used by 'make rayforce' — run 'make clean && make test'" >&2; exit 1; }
+	@$(MAKE) check-connect
 	@$(CC) $(CFLAGS) -o test/driver $(DRIVER_SRCS) $(CORE)/librayforce.a $(LIBS)
 	@CORE_SRC=$(CORE)/src ./test/run.sh ./test/driver test/rfl
 
@@ -97,13 +109,20 @@ rayforce: pull_core
 	     -e 's@!interactive && !(port > 0)@!interactive \&\& !(port > 0 || q_serve_active())@' \
 	     -e 's@server_only = poll && port > 0@server_only = poll \&\& (port > 0 || q_serve_active())@' \
 	     -e 's@} else if (poll && port > 0) {@} else if (poll \&\& (port > 0 || q_serve_active())) {@' \
+	     -e 's@rc != 0 && !interactive && serve)@rc != 0 \&\& !interactive \&\& (serve || q_serve_active()))@' \
+	     -e 's@!interactive && !serve)@!interactive \&\& !(serve || q_serve_active()))@' \
+	     -e 's@server_only = poll && serve @server_only = poll \&\& (serve || q_serve_active()) @' \
+	     -e 's@} else if (poll && serve) {@} else if (poll \&\& (serve || q_serve_active())) {@' \
 	     -e 's@set plain auth password\\n@set q/native IPC password\\n@' \
 	     -e 's@set restricted auth password\\n@set restricted q/native IPC password\\n  -q, --q-serve [HOST:]PORT  serve Rayfall over the q wire (loopback unless HOST given)\\n@' \
 	     -e 's@if (poll) ray_runtime_set_poll(poll);@if (poll) { ray_runtime_set_poll(poll); extern int64_t q_serve_from_args(ray_poll_t*, int, char**); if (q_serve_from_args(poll, argc, argv) < 0) { rc = 2; goto done; } }@' \
 		$(CORE)/src/app/main.c > $(CORE)/src/app/main.c.q && \
 		mv $(CORE)/src/app/main.c.q $(CORE)/src/app/main.c
-	@test "$$(grep -c 'q_serve_active())' $(CORE)/src/app/main.c)" -eq 4 || \
-		{ echo "main.c: the -q keep-alive patch did not apply to this core" >&2; exit 1; }
+	@# Core <= 3.5 gates on `port > 0`, core >= 3.6 on a `serve` flag. A core has
+	@# exactly one of the two forms, so exactly 4 sites must be patched either way.
+	@n="$$(grep -c 'q_serve_active())' $(CORE)/src/app/main.c)"; \
+	test "$$n" -eq 4 || \
+		{ echo "main.c: the -q keep-alive patch hit $$n sites, expected 4 (the 'port > 0' or the 'serve' form); this core's src/app/main.c needs new sed anchors" >&2; exit 1; }
 	@ver='$(RAY_VERSION)'; ref='$(RAYFORCE_REF)'; \
 	if [ -z "$$ver" ] && [ -z "$(RAYFORCE_LOCAL_PATH)" ] && printf '%s' "$$ref" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$$'; then \
 		ver=$${ref#v}; \

@@ -79,6 +79,7 @@ int    q_connect(const char *host, int port, const char *user,
 int    q_connect_opts(const char *host, int port, const char *user,
                       const char *password, int timeout_ms,
                       int keepalive_ms);                   /* q_connect, keepalive chosen */
+int    q_connect_gai_error(void);                           /* EAI_* of a host that did not resolve */
 int    q_close(int fd);
 ray_t *q_send(int fd, ray_t *msg, char *err, size_t n);   /* convenience: encode+exchange+decode */
 ```
@@ -148,6 +149,12 @@ Your glue does two jobs:
    blocks.
 2. **Map results onto your error model:**
    - `q_connect` < 0: branch on `Q_ERR_SOCKET` / `Q_ERR_HANDSHAKE` / `Q_ERR_TIMEOUT`.
+     errno gives the cause of `Q_ERR_SOCKET` (`EINVAL` for a bad host or port,
+     the socket or connect error such as `ECONNREFUSED`, with or without a
+     timeout) and is `ETIMEDOUT` with `Q_ERR_TIMEOUT`. A host that does not
+     resolve leaves errno 0 (the cause, with `EAI_SYSTEM`) and its `EAI_*`
+     code in `q_connect_gai_error()`, for `gai_strerror`; it is 0 after any
+     other outcome, and per thread.
    - `q_send` returns `NULL` → transport/serialization failure; the reason is in your `err` buffer.
    - `q_send` returns a `ray_t` that is itself a `RAY_ERROR`: a Q server-side error (the q error text is in both the error code and message). Surface it as a normal error, not a value.
 
@@ -283,6 +290,12 @@ connection a `q_serve` listener accepted is held to 256 MiB per frame body,
 on the wire and decompressed. Messages over 2 GiB need a
 later capability in the handshake, which rayforce-q does not offer.
 
+The same 256 MiB bounds what the server sends: a reply (or a `.q.post` frame),
+header included, is never compressed, and one over 256 MiB is refused before
+any byte is written. The request it answers gets a `limit` error and the
+connection stays open; `.q.post` returns the `limit` error to the script.
+Replies the peer is slow to read are queued up to the same 256 MiB.
+
 A frame whose header declares more than its limit fails the read, and the
 connection is closed. A compressed frame can declare a small size on the wire
 and an uncompressed size over the limit. Decompression refuses that one, and
@@ -367,3 +380,4 @@ The contract:
 - Nothing is persisted. The list is process-wide and lives as long as the runtime (`q_env_register()` drops what an earlier runtime left). Set it at load time, before the listener opens, like the hooks; it takes effect for the requests that arrive after the call. `.q.readonly` is a restricted builtin, so a restricted (remote) evaluation cannot change it.
 - The default is the empty list: every sync request is journaled, as before.
 - Replay is unaffected: unlisted requests, hooked ones included, are recorded and replayed as they were; the unrecorded reads have nothing to replay. `.q.dispatch_sync` is not involved.
+- A string request holding a NUL byte is refused with a `parse` error before a hook or the journal sees it, listed head or not, so it is never recorded and a replay cannot run a prefix of it.

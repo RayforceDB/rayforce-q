@@ -34,6 +34,80 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   fd, flags)` takes `Q_CONN_TRUSTED`. `q_conn_attach(poll, fd)` is
   `q_conn_attach_opts(poll, fd, 0)`, and unknown flag bits return -1 with the
   fd untouched.
+- **`q_connect_gai_error()`** returns the `getaddrinfo` code (`EAI_*`, for
+  `gai_strerror`) when the calling thread's latest `q_connect` or
+  `q_connect_opts` returned `Q_ERR_SOCKET` because the host did not resolve,
+  and 0 otherwise.
+
+### Changed
+
+- **The line logged when an async frame fails now says which connection and
+  why.** An async frame has no reply, so a failure was reported only as `q:
+  async message raised an error`, with no handle, no error and no way to tell
+  a `.q.on 'async` hook that raised from a restricted connection that refused
+  a source string. It is now `q: async message raised an error (handle=0
+  code=access msg="restricted")`, and for a string refused on a restricted
+  connection it also carries the text: `q: async message raised an error
+  (handle=0 code=access msg="source text disabled on restricted q connection"
+  text="(set fromstr 99)")`. The old `q: async message raised an error`
+  prefix is kept, so existing log matching still works; the `text=` field
+  and the code tell a refusal from a hook error. `text` is the first 64 bytes
+  of the string, with control characters, quotes, backslashes and non-ASCII
+  bytes escaped (`\n`, `\x01`), and the message is cut at 128 bytes, so a
+  peer cannot flood or forge log lines. A raise's text is read only for a
+  frame that was evaluated, never left over from an earlier request. Nothing
+  but the stderr text changes.
+
+### Fixed
+
+- **`q_connect` leaves errno naming the failure** (#82). Return codes are
+  unchanged. A refused connect with a timeout left `EINPROGRESS` and now leaves
+  the `SO_ERROR` code (`ECONNREFUSED`), as the same connect without a timeout
+  did. `Q_ERR_TIMEOUT` leaves `ETIMEDOUT`. A host that does not resolve kept
+  whatever errno an earlier call had left; errno is now 0 (the cause, with
+  `EAI_SYSTEM`) and the reason is in `q_connect_gai_error()`. A NULL or empty
+  host or a port outside 1..65535 leaves `EINVAL`. The `close` and
+  `freeaddrinfo` after a failed connect no longer overwrite it.
+
+- **`make rayforce` builds on core v3.6.0 and later again.** Core v3.6.0
+  replaced the `port > 0` tests in `src/app/main.c` with a `serve` flag, so
+  the four `sed` anchors that keep the process alive for `-q` no longer
+  matched and the build stopped at "the -q keep-alive patch did not apply to
+  this core". The patch now has an anchor for each form and applies the one
+  the core has, so it builds on core v3.5.0 and earlier (`port > 0`) and on
+  v3.6.0 and later (`serve`). The guard is unchanged in strength: exactly
+  four sites must be patched, otherwise the build fails with a message naming
+  the count.
+
+- **A request whose text holds a NUL byte is refused, not run up to the NUL.**
+  The server handed a string request to the parser as a C string, which ends at
+  the first NUL, so `h "(+ 1 2)\0(+ 5 5)"` answered `3`, the first form only,
+  and an async one ran its first form. Real q refuses such text (`'char`). The
+  server now answers a sync request with a `parse` error (`request text
+  contains a NUL byte`) and logs an async one as `q: async message raised an
+  error`, before a `.q.on` hook, the journal or the evaluator sees it, so
+  nothing is written to the WAL and a replay cannot run what the live request
+  did not. `.q.dispatch_sync` refuses such a string the same way. The wire
+  changes only for this input: a reply that was a value is now an error frame.
+  Text without a NUL is unchanged, and so is a request that is not a string.
+
+- **A reply over 256 MiB answers with a `limit` error instead of dropping the
+  connection.** The reply was queued unchecked: when the socket took part of it
+  and the rest did not fit the 256 MiB outbound cap, the server closed the
+  connection with half a frame on the wire, so q reported `rcv handle: 3. OS
+  reports: Invalid argument` for `h "til 40000000"` and the next request on the
+  handle failed with `Bad file descriptor`. Whether such a reply went out whole
+  also depended on how much the socket took at once. A reply whose frame, header
+  included, is over 256 MiB is now refused before anything is written, and the
+  request gets `'limit` (`reply of N bytes exceeds the 268435456-byte limit`);
+  the connection stays open. A reply of exactly 256 MiB is still sent, and
+  replies are not compressed. `.q.post` of such a frame returns the same `limit`
+  error, where it returned `post queue full or out of memory` or closed the
+  connection. A peer that was slow to read, with replies already queued, is
+  closed as before. The wire changes only for a reply over the cap: the
+  connection used to be dropped or, when the socket took enough of it at
+  once, delivered; an unusually large reply a peer relied on getting through
+  is now an error.
 
 ### Notes
 

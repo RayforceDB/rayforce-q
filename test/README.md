@@ -30,6 +30,10 @@ driver [--host H --port P ...] file.rfl …  # be a CLIENT, running .rfl files
 
 ## Running
 
+Both `make test` and `make recheck` run [the mocked connect checks](connect_errno.c).
+To run them alone with local Rayforce headers and no network access, use
+`make check-connect CC=clang CORE=/path/to/rayforce`.
+
 ```sh
 # clone the core from GitHub, build, and run:
 make test
