@@ -48,6 +48,24 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   changes only for this input: a reply that was a value is now an error frame.
   Text without a NUL is unchanged, and so is a request that is not a string.
 
+- **A reply over 256 MiB answers with a `limit` error instead of dropping the
+  connection.** The reply was queued unchecked: when the socket took part of it
+  and the rest did not fit the 256 MiB outbound cap, the server closed the
+  connection with half a frame on the wire, so q reported `rcv handle: 3. OS
+  reports: Invalid argument` for `h "til 40000000"` and the next request on the
+  handle failed with `Bad file descriptor`. Whether such a reply went out whole
+  also depended on how much the socket took at once. A reply whose frame, header
+  included, is over 256 MiB is now refused before anything is written, and the
+  request gets `'limit` (`reply of N bytes exceeds the 268435456-byte limit`);
+  the connection stays open. A reply of exactly 256 MiB is still sent, and
+  replies are not compressed. `.q.post` of such a frame returns the same `limit`
+  error, where it returned `post queue full or out of memory` or closed the
+  connection. A peer that was slow to read, with replies already queued, is
+  closed as before. The wire changes only for a reply over the cap: the
+  connection used to be dropped or, when the socket took enough of it at
+  once, delivered; an unusually large reply a peer relied on getting through
+  is now an error.
+
 ### Notes
 
 - **2.7.0 restricted outbound connections under `-U`, and should have listed

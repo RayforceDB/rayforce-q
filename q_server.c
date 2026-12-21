@@ -913,7 +913,9 @@ static int64_t q_send_fn(int64_t fd, uint8_t *buf, int64_t len) {
 static int q_test_fail_tail_alloc;
 void q_test_fail_next_tail_alloc(void) { q_test_fail_tail_alloc = 1; }
 
-enum { Q_QUEUE_CONNECTION_LOST = -2 };
+/* A frame cannot be queued: it is over the cap. Nothing of it was written, and
+ * the connection is as it was. */
+enum { Q_QUEUE_TOO_LARGE = -3, Q_QUEUE_CONNECTION_LOST = -2 };
 
 static int q_queue_frame(ray_poll_t *poll, ray_selector_t *sel, uint8_t *buf,
                          int64_t len) {
@@ -931,6 +933,15 @@ static int q_queue_frame(ray_poll_t *poll, ray_selector_t *sel, uint8_t *buf,
    * as it was. A hard send error always means the connection is dead. */
   int64_t sent = 0;
   int64_t id = sel->id;
+  /* A frame over the cap could only be written when the socket happens to
+   * take enough of it at once, and otherwise would fail on its tail with half
+   * of it on the wire. Whether it goes out must not depend on the socket, so
+   * it is refused whole, before a byte is written. `len` is the frame as sent,
+   * header included, and replies are not compressed. */
+  if (len > Q_MAX_BODY) {
+    free(buf);
+    return Q_QUEUE_TOO_LARGE;
+  }
   if (sel->tx.buf == NULL) {
     while (sent < len) {
       int64_t n = q_send_fn(sel->fd, buf + sent, len - sent);
@@ -1035,6 +1046,22 @@ static int q_send_result(ray_poll_t *poll, ray_selector_t *sel, ray_t *result,
     if (rc < 0)
       return -1;
   }
+  buf[1] = Q_MSG_RESPONSE;
+  int64_t frame_len = len;
+  int rc = q_queue_frame(poll, sel, buf, len);
+  if (rc != Q_QUEUE_TOO_LARGE)
+    return rc;
+  /* The reply is over the cap: the caller gets an error for its request, in
+   * place of the reply, and the connection stays usable. */
+  ray_t *e =
+      ray_error("limit", "reply of %lld bytes exceeds the %lld-byte limit",
+                (long long)frame_len, (long long)Q_MAX_BODY);
+  buf = NULL;
+  len = 0;
+  int erc = q_encode(e, &buf, &len, err, sizeof err);
+  q_release_any(e);
+  if (erc < 0)
+    return -1;
   buf[1] = Q_MSG_RESPONSE;
   return q_queue_frame(poll, sel, buf, len);
 }
@@ -1778,6 +1805,11 @@ ray_t *q_conn_post(ray_poll_t *poll, int64_t id, ray_t *msg) {
    * publisher. */
   int queued = q_queue_frame(poll, sel, buf, len);
   if (queued < 0) {
+    if (queued == Q_QUEUE_TOO_LARGE)
+      return ray_error("limit",
+                       "q: frame of %lld bytes exceeds the %lld-byte "
+                       "limit; not sent",
+                       (long long)len, (long long)Q_MAX_BODY);
     if (queued == Q_QUEUE_CONNECTION_LOST)
       return ray_error("io", "q: post failed; connection closed");
     if (!q_conn_is_handle(poll, id))

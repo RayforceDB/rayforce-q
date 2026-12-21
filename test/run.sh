@@ -408,6 +408,62 @@ with socket.create_connection((host, port), 1.0) as s:
         raise SystemExit("inbound response frame was accepted")
 PY
 
+echo "checking a reply over the outbound cap is answered with an error..."
+python3 - "$HOST" "$SERVERPORT" <<'PY'
+import socket
+import struct
+import sys
+
+host, port = sys.argv[1], int(sys.argv[2])
+CAP = 256 * 1024 * 1024        # Q_MAX_BODY: the largest frame the server sends
+OVERHEAD = 14                  # 8-byte header, type, attribute, 4-byte length
+
+def recv_exact(sock, size):
+    chunks = bytearray()
+    while len(chunks) < size:
+        part = sock.recv(min(size - len(chunks), 1 << 20))
+        if not part:
+            raise SystemExit("big reply test: server closed the connection")
+        chunks.extend(part)
+    return bytes(chunks)
+
+def chars(text):
+    return bytes([10, 0]) + struct.pack("<I", len(text)) + text
+
+def sync(sock, text):
+    body = chars(text)
+    sock.sendall(struct.pack("<BBBBI", 1, 1, 0, 0, 8 + len(body)) + body)
+    header = recv_exact(sock, 8)
+    return header, recv_exact(sock, struct.unpack_from("<I", header, 4)[0] - 8)
+
+def take(n):
+    return b'(take "x" %d)' % n
+
+with socket.create_connection((host, port), 5.0) as s:
+    s.settimeout(120.0)
+    s.sendall(bytes([3, 0]))
+    if s.recv(1) != bytes([3]):
+        raise SystemExit("bad Q handshake response")
+    # A frame of exactly the cap is sent whole ...
+    header, body = sync(s, take(CAP - OVERHEAD))
+    if struct.unpack_from("<I", header, 4)[0] != CAP or body[:1] != b'\x0a':
+        raise SystemExit(f"big reply test: a frame at the cap was not sent: {header.hex()}")
+    # ... one byte more is an error for that request, not a dropped connection.
+    header, body = sync(s, take(CAP - OVERHEAD + 1))
+    if body[:1] != b'\x80' or b'limit' not in body:
+        raise SystemExit(f"big reply test: no limit error for a reply over the cap: {body[:64]!r}")
+    # A reply well over the cap, which the socket cannot take at once: the case
+    # that used to close the connection half way through the frame.
+    header, body = sync(s, b"(til 40000000)")
+    if body[:1] != b'\x80' or b'limit' not in body:
+        raise SystemExit(f"big reply test: no limit error for a 320 MB reply: {body[:64]!r}")
+    # The connection is still usable.
+    header, body = sync(s, b"(+ 1 2)")
+    if body != bytes([0xf9]) + struct.pack("<q", 3):
+        raise SystemExit(f"big reply test: connection unusable afterwards: {body!r}")
+print("big reply checks ok")
+PY
+
 echo "checking multi-chunk Q frame decoding..."
 python3 - "$HOST" "$SERVERPORT" <<'PY'
 import socket
