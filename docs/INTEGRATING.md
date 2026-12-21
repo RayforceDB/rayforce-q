@@ -45,6 +45,17 @@ against. Its requirements:
   request evaluated while the embedder is inside a frame can then bind into
   it, and one that reaches a hook through `.q.dispatch_sync` can shadow a
   function the hook calls, which then runs unrestricted.
+- `q_serve_at(poll, host, 0)` (a port the kernel picks) needs a core whose
+  listen takes port 0: core #2646 (58479957, first in v3.6.0). No macro marks
+  it, so `q_server.h` sets `Q_HAVE_LISTENER_PORT` from
+  `RAY_POLL_LISTENER_AUTH_API` (core #2821), which came after it. v3.6.0 and a
+  dev core between #2646 and #2821 get 0: define `Q_HAVE_LISTENER_PORT=1`
+  yourself there. With 0, port 0 is refused (-1) as before. `q_serve_port`
+  reads a q listener's bound port on every core. The core's
+  `ray_poll_listener_port` and `ray_poll_listener_close` do not see a q
+  listener (it carries no core listener mark, so `ray_poll_listener_auth_set`
+  is refused for it rather than accepted and ignored); stop one with
+  `ray_poll_deregister`.
 - q timespan support needs a core whose `rayforce.h` declares `RAY_TIMESPAN`
   (v3.0.1 is the first release; v2.11.x lacks it). `q.h` detects it with
   `#ifdef RAY_TIMESPAN` and sets `Q_HAVE_TIMESPAN` to 1 or 0 (define it yourself

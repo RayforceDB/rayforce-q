@@ -54,6 +54,14 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   `gai_strerror`) when the calling thread's latest `q_connect` or
   `q_connect_opts` returned `Q_ERR_SOCKET` because the host did not resolve,
   and 0 otherwise.
+- **`q_serve_at` takes port 0, and `q_serve_port` reads the bound port back**
+  (#80, in part). With `Q_HAVE_LISTENER_PORT` (a core with #2646; set by
+  default when it defines `RAY_POLL_LISTENER_AUTH_API`, define it 1 yourself
+  for v3.6.0) port 0 asks the kernel for a free port; on an older core it is
+  refused as before. `q_serve_port(poll, id)` gives a q listener's port, or -1
+  for an id that is not one (closed included), on every core. Per-listener
+  password and role are not supported yet: every q listener still uses the
+  poll's, and the core refuses `ray_poll_listener_auth_set` for a q listener.
 
 ### Changed
 

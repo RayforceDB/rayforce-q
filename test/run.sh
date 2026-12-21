@@ -152,6 +152,9 @@ echo "running Q CLI argument selftest..."
 echo "running q authentication selftest..."
 "$DRIVER" --q-auth-selftest
 
+echo "running listener port selftest..."
+"$DRIVER" --listener-port-selftest
+
 # ---- Bind address of the `-q` listener: loopback unless asked otherwise.
 # q_serve_from_args is what the rayforce binary runs for `-q`; the driver's
 # --serve-args drives it directly. Reads the kernel's listening table, so it

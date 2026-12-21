@@ -174,6 +174,7 @@ To *be* a Q server (the mirror of the client), bindings additionally compile [`q
  * selector id (>= 0), or -1. */
 int64_t q_serve(ray_poll_t *poll, int port);                       /* all interfaces */
 int64_t q_serve_at(ray_poll_t *poll, const char *host, int port);  /* one IPv4 address; NULL/"" = q_serve */
+int     q_serve_port(ray_poll_t *poll, int64_t id);  /* bound port of a q listener id, or -1 */
 
 /* Put a q_connect fd on the poll, so the peer can push (what .q.connect does).
  * flags: 0, or Q_CONN_TRUSTED to evaluate its frames unrestricted on a
