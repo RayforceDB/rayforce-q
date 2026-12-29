@@ -169,14 +169,17 @@ static ray_t *qb_connect(ray_t **args, int64_t n) {
   if (n >= 5) {
     int tok;
     int64_t timeout_value = q_atom_i64(args[4], &tok);
-    if (!tok)
-      return ray_error("type", ".q.connect: timeout must be an integer");
-    if (timeout_value < 0 || timeout_value > INT_MAX)
+    if (!tok || timeout_value < 0 || timeout_value > INT_MAX) {
+      q_secure_zero(password, sizeof password);
+      if (!tok)
+        return ray_error("type", ".q.connect: timeout must be an integer");
       return ray_error("range", ".q.connect: timeout must be in 0..INT_MAX ms");
+    }
     timeout_ms = (int)timeout_value;
   }
 
   int fd = q_connect(host, (int)port, user, password, timeout_ms);
+  q_secure_zero(password, sizeof password);
   if (fd < 0) {
     switch (fd) {
     case Q_ERR_TIMEOUT:

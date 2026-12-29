@@ -104,6 +104,11 @@ int q_connect_opts(const char *host, int port, const char *user,
  * or never ran on this thread. */
 int q_connect_gai_error(void);
 
+/* Overwrite n bytes at p with zeros in a way the compiler may not drop as a
+ * dead store, so a credential does not outlive its use in memory (#79). The
+ * module wipes its own copies with it; an embedder can wipe its own. */
+void q_secure_zero(void *p, size_t n);
+
 /* Close a connection fd. Returns 0 on success, -1 on an invalid fd. */
 int q_close(int fd);
 
