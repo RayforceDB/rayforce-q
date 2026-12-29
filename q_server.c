@@ -1177,12 +1177,16 @@ static ray_t *q_read_handshake(ray_poll_t *poll, ray_selector_t *sel) {
 
   if (b == 0x00) {
 #ifdef RAY_POLL_AUTH_API
-    if (!ray_poll_auth_check(poll, cd->hs,
-                             (size_t)(cd->hs_len > 0 ? cd->hs_len - 1 : 0))) {
+    int ok = ray_poll_auth_check(poll, cd->hs,
+                                 (size_t)(cd->hs_len > 0 ? cd->hs_len - 1 : 0));
 #else
     /* No second password verifier: old cores must not serve credentials. */
-    if (poll->auth_secret[0] != 0) {
+    int ok = poll->auth_secret[0] == 0;
 #endif
+    /* The login is checked; nothing reads it again. */
+    q_secure_zero(cd->hs, sizeof cd->hs);
+    cd->hs_len = 0;
+    if (!ok) {
       ray_poll_deregister(poll, sel->id);
       return NULL;
     }
@@ -1658,6 +1662,9 @@ static void q_on_close(ray_poll_t *poll, ray_selector_t *sel) {
     if (cd->sync_resp)
       q_release_any(cd->sync_resp);
     cd->magic = 0;
+    /* A peer that hangs up mid-login, or sends too long a one, leaves its
+     * partial login here. */
+    q_secure_zero(cd->hs, sizeof cd->hs);
     free(cd->rx_body);
     free(cd);
     sel->data = NULL;

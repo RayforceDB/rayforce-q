@@ -2499,6 +2499,7 @@ int q_connect_opts(const char *host, int port, const char *user,
   login[off++] = 0x00;
 
   int sent_ok = q_send_all(fd, login, off) >= 0;
+  q_secure_zero(login, off);
   if (login != stackbuf)
     free(login);
 
@@ -2525,6 +2526,12 @@ int q_connect_opts(const char *host, int port, const char *user,
 }
 
 int q_connect_gai_error(void) { return q_gai_error; }
+
+void q_secure_zero(void *p, size_t n) {
+  volatile unsigned char *v = (volatile unsigned char *)p;
+  while (n--)
+    *v++ = 0;
+}
 
 int q_close(int fd) {
   if (fd < 0)

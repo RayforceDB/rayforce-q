@@ -1195,6 +1195,17 @@ static int run_codec_selftest(void) {
   }
 #endif
 
+  {
+    char secret[] = "user:secret";
+    q_secure_zero(secret, sizeof secret);
+    for (size_t i = 0; i < sizeof secret; i++)
+      if (secret[i] != 0) {
+        fprintf(stderr, "codec selftest: q_secure_zero left byte %zu\n", i);
+        failures++;
+        break;
+      }
+  }
+
   failures += cols_codec_checks();
 
   int listener = socket(AF_INET, SOCK_STREAM, 0);

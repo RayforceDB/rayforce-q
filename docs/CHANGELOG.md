@@ -106,6 +106,20 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
 
 ### Fixed
 
+- **Credentials no longer stay in this module's memory after use** (#79).
+  Three copies of a login are now wiped with zeros once they are used:
+  - the server's copy of a q client's login: the `user:password` bytes are
+    kept until the auth check, then wiped right after it, whether it passed
+    or failed, and when a peer hangs up mid-login;
+  - the `user:password` buffer `q_connect` sends, on the stack or heap;
+  - `.q.connect`'s copy of the password, after the connect and on its error
+    returns.
+
+  The wipe is the new `q_secure_zero(p, n)` (`q.h`), written so the compiler
+  cannot drop it as a dead store; an embedder can call it on its own copies.
+  Out of scope: the password string the caller passed to `.q.connect`, which
+  is a core object (rayforce#2589), and copies the kernel or the core keep.
+
 - **`q_connect` leaves errno naming the failure** (#82). Return codes are
   unchanged. A refused connect with a timeout left `EINPROGRESS` and now leaves
   the `SO_ERROR` code (`ECONNREFUSED`), as the same connect without a timeout
