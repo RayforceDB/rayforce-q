@@ -591,6 +591,22 @@ static ray_t *q_table_str_col(ray_t *col) {
   return out;
 }
 
+/* Replace *col with its native RAY_STR form when it is one of the q text
+ * column shapes q_table_str_col converts. Returns NULL when *col was kept or
+ * replaced, or an error; *col stays owned by the caller either way. Both
+ * table builders, q_make_table and q_des_table_cols, run every column
+ * through it (#98). */
+static ray_t *q_table_text_col(ray_t **col) {
+  ray_t *str_col = q_table_str_col(*col);
+  if (str_col == NULL)
+    return NULL;
+  if (RAY_IS_ERR(str_col))
+    return str_col;
+  ray_release(*col);
+  *col = str_col;
+  return NULL;
+}
+
 /* Build a v2 table from RAY_SYM-vec of names and RAY_LIST of vectors. */
 static ray_t *q_make_table(ray_t *keys, ray_t *vals) {
   if (keys == NULL || vals == NULL || keys->type != RAY_SYM ||
@@ -603,16 +619,12 @@ static ray_t *q_make_table(ray_t *keys, ray_t *vals) {
   }
   ray_t **cols = (ray_t **)ray_data(vals);
   for (int64_t i = 0; i < vals->len; i++) {
-    ray_t *str_col = q_table_str_col(cols[i]);
-    if (str_col == NULL)
-      continue;
-    if (RAY_IS_ERR(str_col)) {
+    ray_t *e = q_table_text_col(&cols[i]);
+    if (e != NULL) {
       ray_release(keys);
       ray_release(vals);
-      return str_col;
+      return e;
     }
-    ray_release(cols[i]);
-    cols[i] = str_col;
   }
   ray_t *tbl = q_build_table((const int64_t *)ray_data(keys),
                              (ray_t *const *)cols, keys->len);
@@ -2324,6 +2336,11 @@ static ray_t *q_des_table_cols(uint8_t **buf, int64_t *len, int depth,
       goto done;
     }
     cols[slot[i]] = col;
+    ray_t *e = q_table_text_col(&cols[slot[i]]);
+    if (e != NULL) {
+      res = e;
+      goto done;
+    }
   }
 
   /* Close up the names the key side answered, keeping proj's order. */
