@@ -2545,17 +2545,23 @@ static int q_auth_login(ray_poll_t *poll, int port, const char *login,
   return ok;
 }
 
-static int q_auth_query(ray_poll_t *poll, int port, int restricted) {
+static int q_auth_query_as(ray_poll_t *poll, int port, const char *login,
+                           int restricted) {
   int fd = tcp_connect_local(port);
   if (fd < 0) return 1;
-  const char login[] = "alice:hunter2";
-  uint8_t hello[sizeof login + 1];
-  memcpy(hello, login, sizeof login - 1);
-  hello[sizeof login - 1] = 3;
-  hello[sizeof login] = 0;
+  size_t login_len = strlen(login);
+  uint8_t hello[256];
+  if (login_len + 2 > sizeof hello) {
+    close(fd);
+    return 1;
+  }
+  memcpy(hello, login, login_len);
+  hello[login_len] = 3;
+  hello[login_len + 1] = 0;
   uint8_t reply = 0, frame[128], response[512];
   int failed = 0;
-  if (send(fd, hello, sizeof hello, 0) != (ssize_t)sizeof hello) failed = 1;
+  if (send(fd, hello, login_len + 2, 0) != (ssize_t)(login_len + 2))
+    failed = 1;
   pump_poll(poll, 50);
   if (!failed && (recv(fd, &reply, 1, 0) != 1 || reply != 3)) failed = 1;
   size_t n = str_frame(frame, "(+ 40 2)");
@@ -2577,6 +2583,10 @@ static int q_auth_query(ray_poll_t *poll, int port, int restricted) {
   close(fd);
   pump_poll(poll, 20);
   return failed;
+}
+
+static int q_auth_query(ray_poll_t *poll, int port, int restricted) {
+  return q_auth_query_as(poll, port, "alice:hunter2", restricted);
 }
 
 static int run_q_auth_selftest(void) {
@@ -2735,9 +2745,15 @@ static int run_listener_port_selftest(void) {
             (long long)fid);
   if (pa <= 0 || pb <= 0 || pa == pb || pa == fixed || pb == fixed)
     LP_FAIL("ports %d %d (fixed %d)\n", pa, pb, fixed);
-#ifdef RAY_POLL_LISTENER_AUTH_API
-  /* Not marked as the core's listener: per-listener auth is not honoured by
-   * q_accept, so the core must refuse to set it rather than report success. */
+#if Q_HAVE_LISTENER_AUTH
+  /* A q listener carries the core's listener mark: the core reads its port
+   * as q_serve_port does. (--listener-auth-selftest covers the setting.) */
+  if (ray_poll_listener_port(poll, a) != pa)
+    LP_FAIL("core reads q listener a's port as %d, not %d\n",
+            ray_poll_listener_port(poll, a), pa);
+#elif defined(RAY_POLL_LISTENER_AUTH_API)
+  /* Built with Q_HAVE_LISTENER_AUTH 0 on a core that has the API: q_accept
+   * reads no per-listener setting, so the core must refuse to take one. */
   if (ray_poll_listener_port(poll, a) != -1)
     LP_FAIL("core listener mark set on a q listener\n");
   if (ray_poll_listener_auth_set(poll, a, "pw", true) == RAY_OK)
@@ -2801,6 +2817,98 @@ static int run_listener_port_selftest(void) {
          Q_HAVE_LISTENER_PORT ? "supported" : "refused");
   return failures ? 1 : 0;
 }
+/* Per-listener password and role (#80), on loopback only. Without
+ * Q_HAVE_LISTENER_AUTH there is nothing to check. */
+static int run_listener_auth_selftest(void) {
+#if !Q_HAVE_LISTENER_AUTH
+  printf("listener auth selftest: skipped (core without per-listener auth)\n");
+  return 0;
+#else
+  int failures = 0;
+  ray_runtime_t *rt = ray_runtime_create(0, NULL);
+  if (!rt)
+    return 1;
+  q_env_register();
+  ray_poll_t *poll = ray_poll_create();
+  if (!poll) {
+    ray_runtime_destroy(rt);
+    return 1;
+  }
+  ray_runtime_set_poll(poll);
+#define LA_FAIL(...)                                                           \
+  do {                                                                         \
+    fprintf(stderr, "listener auth selftest: " __VA_ARGS__);                   \
+    failures++;                                                                \
+  } while (0)
+
+  /* The poll: password hunter2, read-write. Listener a: its own password
+   * alpha, restricted. Listener b: no setting of its own. */
+  ray_poll_auth_set(poll, "hunter2", false);
+  int pa = free_tcp_port(), pb = free_tcp_port();
+  int64_t a = q_serve_at(poll, "127.0.0.1", pa);
+  int64_t b = q_serve_at(poll, "127.0.0.1", pb);
+  if (a < 0 || b < 0)
+    LA_FAIL("cannot serve on %d / %d\n", pa, pb);
+  if (ray_poll_listener_auth_set(poll, a, "alpha", true) != RAY_OK)
+    LA_FAIL("the core refused a setting for q listener a\n");
+
+  if (!q_auth_login(poll, pa, "alice:alpha", 3))
+    LA_FAIL("a refused its own password\n");
+  if (q_auth_login(poll, pa, "alice:hunter2", 3))
+    LA_FAIL("a accepted the poll's password\n");
+  failures += q_auth_query_as(poll, pa, "alice:alpha", 1);
+  if (!q_auth_login(poll, pb, "alice:hunter2", 3))
+    LA_FAIL("b refused the poll's password\n");
+  if (q_auth_login(poll, pb, "alice:alpha", 3))
+    LA_FAIL("b accepted a's password\n");
+  failures += q_auth_query_as(poll, pb, "alice:hunter2", 0);
+
+  /* No password on a: any login, still restricted. */
+  if (ray_poll_listener_auth_set(poll, a, NULL, true) != RAY_OK)
+    LA_FAIL("cannot clear a's password\n");
+  if (!q_auth_login(poll, pa, "", 3))
+    LA_FAIL("a asked for a password after it was cleared\n");
+  failures += q_auth_query_as(poll, pa, "anyone", 1);
+
+  /* A login pending when its listener closes is refused, not checked
+   * against the poll or a later listener. */
+  if (ray_poll_listener_auth_set(poll, a, "alpha", false) != RAY_OK)
+    LA_FAIL("cannot reset a's setting\n");
+  int fd = tcp_connect_local(pa);
+  if (fd < 0) {
+    LA_FAIL("cannot connect to a\n");
+  } else {
+    const char part[] = "alice:alpha";
+    const uint8_t end[] = {3, 0};
+    uint8_t reply = 0;
+    pump_poll(poll, 20);
+    if (send(fd, part, sizeof part - 1, 0) != (ssize_t)(sizeof part - 1))
+      LA_FAIL("send failed\n");
+    pump_poll(poll, 20);
+    ray_poll_listener_close(poll, a);
+    pump_poll(poll, 20);
+    int64_t again = q_serve_at(poll, "127.0.0.1", 0);
+    if (send(fd, end, sizeof end, 0) == (ssize_t)sizeof end)
+      pump_poll(poll, 50);
+    if (recv(fd, &reply, 1, MSG_DONTWAIT) == 1)
+      LA_FAIL("a login pending at its listener's close was accepted\n");
+    close(fd);
+    if (again >= 0)
+      ray_poll_listener_close(poll, again);
+    pump_poll(poll, 20);
+  }
+  if (ray_poll_listener_port(poll, b) != pb)
+    LA_FAIL("closing a moved b\n");
+#undef LA_FAIL
+  ray_poll_destroy(poll);
+  ray_runtime_set_poll(NULL);
+  ray_runtime_destroy(rt);
+  q_hooks_release();
+  printf("listener auth selftest: %s\n", failures ? "FAIL" : "ok");
+  return failures ? 1 : 0;
+#endif
+}
+
 /* A q server for one connection: answers the login, then copies every byte
  * it receives to `report`. `lfd` is already listening. */
 static pid_t recording_peer(int lfd, int report) {
@@ -4239,6 +4347,8 @@ int main(int argc, char **argv) {
     return run_q_auth_selftest();
   if (argc >= 2 && strcmp(argv[1], "--listener-port-selftest") == 0)
     return run_listener_port_selftest();
+  if (argc >= 2 && strcmp(argv[1], "--listener-auth-selftest") == 0)
+    return run_listener_auth_selftest();
 
   if (argc >= 3 && strcmp(argv[1], "--serve-args") == 0)
     return run_server_args(argc - 1, argv + 1);

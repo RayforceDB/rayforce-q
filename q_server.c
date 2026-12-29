@@ -157,6 +157,9 @@ typedef struct {
   uint8_t cap;
   uint8_t hs[Q_MAX_HANDSHAKE]; /* login and capability, before the NUL */
   int hs_len;
+  int64_t listener_id;      /* inbound: the listener that accepted it */
+  uint64_t listener_serial; /* and its serial: a later listener that takes
+                               the id is not it */
   uint8_t sync_waiting; /* a q_conn_send is parked on this connection */
   uint8_t sync_ready;   /* its RESPONSE has been deposited below      */
   uint8_t sync_local;   /* sync_resp is our error, not the peer's answer */
@@ -1143,7 +1146,14 @@ static ray_t *q_accept(ray_poll_t *poll, ray_selector_t *sel) {
   }
   cd->magic = Q_CONN_MAGIC;
   cd->gen = q_conn_gen_next++;
+  cd->listener_id = sel->id;
+  cd->listener_serial = sel->serial;
+#if Q_HAVE_LISTENER_AUTH
+  /* The listener's role, else the poll's; read once, at accept. */
+  cd->restricted = ray_poll_listener_restricted(poll, sel->id);
+#else
   cd->restricted = poll->restricted;
+#endif
 
   ray_poll_reg_t reg = {0};
   reg.fd = (int64_t)nfd;
@@ -1176,7 +1186,14 @@ static ray_t *q_read_handshake(ray_poll_t *poll, ray_selector_t *sel) {
   uint8_t b = sel->rx.buf->data[0];
 
   if (b == 0x00) {
-#ifdef RAY_POLL_AUTH_API
+#if Q_HAVE_LISTENER_AUTH
+    /* The listener's password, else the poll's. A listener closed since the
+     * accept (its id possibly taken by another) refuses the login. */
+    if (!ray_poll_still(poll, cd->listener_id, cd->listener_serial) ||
+        !ray_poll_listener_auth_check(
+            poll, cd->listener_id, cd->hs,
+            (size_t)(cd->hs_len > 0 ? cd->hs_len - 1 : 0))) {
+#elif defined(RAY_POLL_AUTH_API)
     if (!ray_poll_auth_check(poll, cd->hs,
                              (size_t)(cd->hs_len > 0 ? cd->hs_len - 1 : 0))) {
 #else
@@ -1705,6 +1722,14 @@ int64_t q_serve_at(ray_poll_t *poll, const char *host, int port) {
     ray_sock_close(fd);
     return -1;
   }
+#if Q_HAVE_LISTENER_AUTH
+  /* The core's listener mark, as ray_ipc_listen_at sets it: q_accept and
+   * q_read_handshake honour a per-listener setting, so the core may take
+   * one for this id. */
+  ray_selector_t *ls = ray_poll_get(poll, id);
+  if (ls)
+    ls->listener = true;
+#endif
   q_hooks_anchor(poll);
   /* Port 0 asked the kernel for one: log the port it gave. */
   if (port == 0) {
@@ -1724,11 +1749,9 @@ int64_t q_serve(ray_poll_t *poll, int port) {
   return q_serve_at(poll, NULL, port);
 }
 
-/* The listener is deliberately not given the core's listener mark
- * (sel->listener, core #2646): with it, ray_poll_listener_auth_set would
- * accept this id and report success although q_accept does not read a
- * per-listener password or role. The close callback tells a q listener from
- * a q connection, or another wire's selector, that has the id now. */
+/* The close callback tells a q listener from a q connection, or another
+ * wire's selector, that has the id now. With Q_HAVE_LISTENER_AUTH the core's
+ * ray_poll_listener_port answers for a q listener too. */
 int q_serve_port(ray_poll_t *poll, int64_t id) {
   if (poll == NULL || id < 0)
     return -1;
@@ -1898,6 +1921,7 @@ int64_t q_conn_attach_opts(ray_poll_t *poll, int fd, unsigned flags) {
   cd->outbound = 1;
   /* Restricted mode guards against peers that connect to us. A peer the
    * embedder dialed and marked trusted is evaluated as its own code. */
+  cd->listener_id = -1; /* dialled out: no listener */
   cd->restricted = (flags & Q_CONN_TRUSTED) ? 0 : poll->restricted;
   cd->established = 1;
   cd->sync_timeout_ms = timeout_ms;

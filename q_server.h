@@ -81,6 +81,21 @@
 #endif
 #endif
 
+/* Q_HAVE_LISTENER_AUTH: 1 when the core has per-listener passwords and roles
+ * (RAY_POLL_LISTENER_AUTH_API, core #2821; on core dev, in no release up to
+ * v3.6.0). q listeners then carry the core's listener mark, so
+ * ray_poll_listener_auth_set, ray_poll_listener_port, ray_poll_listener_close
+ * and .sys.listeners take a q listener's id as they take a native one's, and
+ * a q login is checked against its listener's setting. 0 on older cores: every
+ * q listener on a poll shares the poll's password and role. */
+#ifndef Q_HAVE_LISTENER_AUTH
+#ifdef RAY_POLL_LISTENER_AUTH_API
+#define Q_HAVE_LISTENER_AUTH 1
+#else
+#define Q_HAVE_LISTENER_AUTH 0
+#endif
+#endif
+
 /* Register a Q-protocol listener on `poll`, bound to TCP `port`. Returns the
  * poll selector id (>= 0) on success, or -1 on failure. If the poll was put in
  * restricted mode with ray_poll_set_restricted(), each accepted connection
@@ -101,10 +116,15 @@ int q_journal_size_ok(int64_t size);
  *
  * Port: 1..65535, or 0 with Q_HAVE_LISTENER_PORT for a free port the kernel
  * picks (q_serve_port reads it back); 0 is refused (-1) on an older core.
- * Every listener on a poll shares the poll's password and role
- * (ray_poll_auth_set, ray_poll_set_restricted): a per-listener setting
- * (ray_poll_listener_auth_set) does not apply to q listeners yet, and the
- * core refuses one for a q listener's id. */
+ * Password and role: with Q_HAVE_LISTENER_AUTH, a listener given its own
+ * setting with ray_poll_listener_auth_set(poll, id, password, restricted)
+ * uses it, and one without uses the poll's (ray_poll_auth_set,
+ * ray_poll_set_restricted). A connection takes its role when it is accepted
+ * and keeps it; its login is checked against the listener's password while
+ * the listener exists, and refused when the listener was closed meanwhile.
+ * Without Q_HAVE_LISTENER_AUTH every listener on a poll shares the poll's
+ * password and role, and the core refuses a per-listener setting for a q
+ * listener's id. */
 int64_t q_serve_at(ray_poll_t *poll, const char *host, int port);
 
 /* The TCP port the q listener `id` (what q_serve or q_serve_at returned) is

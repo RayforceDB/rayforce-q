@@ -84,6 +84,17 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
   for an id that is not one (closed included), on every core. Per-listener
   password and role are not supported yet: every q listener still uses the
   poll's, and the core refuses `ray_poll_listener_auth_set` for a q listener.
+- **q listeners honour a per-listener password and role** (#80). On a core
+  with per-listener auth (`RAY_POLL_LISTENER_AUTH_API`, core #2821, on core
+  `dev`; `q_server.h` sets `Q_HAVE_LISTENER_AUTH` from it), a q listener
+  carries the core's listener mark. `ray_poll_listener_auth_set(poll, id,
+  password, restricted)` on a q listener's id now applies to it: `q_accept`
+  takes the listener's role (its own, else the poll's) and `q_read_handshake`
+  checks the login against the listener's password (its own, else the
+  poll's). A login still pending when its listener is closed is refused, also
+  if a later listener takes the id. `ray_poll_listener_port`,
+  `ray_poll_listener_close` and `.sys.listeners` see q listeners too. On older
+  cores nothing changes: every q listener uses the poll's password and role.
 
 ### Changed
 

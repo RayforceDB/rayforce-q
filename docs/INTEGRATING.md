@@ -51,11 +51,21 @@ against. Its requirements:
   `RAY_POLL_LISTENER_AUTH_API` (core #2821), which came after it. v3.6.0 and a
   dev core between #2646 and #2821 get 0: define `Q_HAVE_LISTENER_PORT=1`
   yourself there. With 0, port 0 is refused (-1) as before. `q_serve_port`
-  reads a q listener's bound port on every core. The core's
-  `ray_poll_listener_port` and `ray_poll_listener_close` do not see a q
-  listener (it carries no core listener mark, so `ray_poll_listener_auth_set`
-  is refused for it rather than accepted and ignored); stop one with
-  `ray_poll_deregister`.
+  reads a q listener's bound port on every core. Stop one with
+  `ray_poll_deregister`, or with `ray_poll_listener_close` under
+  `Q_HAVE_LISTENER_AUTH` (below).
+- Per-listener password and role on q listeners (#80) need a core that defines
+  `RAY_POLL_LISTENER_AUTH_API` (core #2821; core `dev`, no release up to
+  v3.6.0); `q_server.h` sets `Q_HAVE_LISTENER_AUTH` from it. With 1, a q
+  listener carries the core's listener mark, so `ray_poll_listener_auth_set`,
+  `ray_poll_listener_port`, `ray_poll_listener_close` and `.sys.listeners`
+  take its id as they take a native listener's. A connection takes its
+  listener's role (its own, else the poll's) when it is accepted, and its login
+  is checked against the listener's password while that listener exists: a
+  login still pending when its listener is closed is refused (native IPC lets
+  it finish with the setting it was accepted under). With 0, every q listener
+  uses the poll's password and role, and the core refuses a per-listener
+  setting for a q listener's id rather than accept and ignore it.
 - q timespan support needs a core whose `rayforce.h` declares `RAY_TIMESPAN`
   (v3.0.1 is the first release; v2.11.x lacks it). `q.h` detects it with
   `#ifdef RAY_TIMESPAN` and sets `Q_HAVE_TIMESPAN` to 1 or 0 (define it yourself
