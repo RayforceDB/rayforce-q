@@ -106,6 +106,18 @@ All notable changes to `rayforce-q` are documented here. The format follows [Kee
 
 ### Fixed
 
+- **`q_decode_cols` decodes text columns the way `q_decode` does** (#98).
+  `q_decode` has turned a table's text columns into RAY_STR columns since
+  2.7.0, but the projecting decoder skipped that step. The two shapes it missed:
+  - a column whose cells are all one character, which q sends as one char
+    vector, failed the whole call (`domain: table add_col: column must be
+    list/vector-like, got str`);
+  - a column of longer strings came back as a RAY_LIST of string atoms
+    instead of a RAY_STR column.
+
+  Both now give a RAY_STR column, on a table and on the value side of a
+  keyed table. Both decoders call one helper for this.
+
 - **`q_connect` leaves errno naming the failure** (#82). Return codes are
   unchanged. A refused connect with a timeout left `EINPROGRESS` and now leaves
   the `SO_ERROR` code (`ECONNREFUSED`), as the same connect without a timeout

@@ -579,6 +579,18 @@ static int expect_cuts_fail(const char *what, uint8_t *body, int64_t len,
   return 0;
 }
 
+/* Every one of tbl's first n columns is a RAY_STR vector of three rows. */
+static int text_cols_ok(ray_t *tbl, int n) {
+  if (tbl == NULL || RAY_IS_ERR(tbl))
+    return 0;
+  for (int i = 0; i < n; i++) {
+    ray_t *c = ray_table_get_col_idx(tbl, i);
+    if (c == NULL || c->type != RAY_STR || c->len != 3)
+      return 0;
+  }
+  return 1;
+}
+
 /* q_decode_cols over q_encode'd and hand-built messages; needs no q. */
 static int cols_codec_checks(void) {
   int failures = 0;
@@ -711,6 +723,67 @@ static int cols_codec_checks(void) {
   }
   release_any(r);
 #endif
+
+  /* #98: inside a table, a char vector is a column of one-character texts
+   * and a general list of char vectors is a text column. q_decode_cols must
+   * turn both into RAY_STR columns, as q_decode does: before, the first
+   * failed the table build and the second stayed a list of string atoms.
+   * The value side of a keyed table takes the same path. */
+  {
+    /* ([] c:"abc"; s:("x";"yz";"pqr")) */
+    uint8_t text[] = {98,  0, 99,  11, 0, 2, 0,   0,   0,
+                      'c', 0, 's', 0,                       /* table, names */
+                      0,   0, 2,   0,  0, 0,                /* two columns */
+                      10,  0, 3,   0,  0, 0, 'a', 'b', 'c', /* c: "abc" */
+                      0,   0, 3,   0,  0, 0,                /* s: a list of 3 */
+                      10,  0, 1,   0,  0, 0, 'x',           /* "x" */
+                      10,  0, 2,   0,  0, 0, 'y', 'z',      /* "yz" */
+                      10,  0, 3,   0,  0, 0, 'p', 'q', 'r'}; /* "pqr" */
+    /* ([k:1 2 3] c:"abc"; s:("x";"yz";"pqr")) */
+    uint8_t key[] = {
+        99, 98, 0, 99, 11, 0, 1, 0, 0, 0, 'k', 0, /* dict, key table, names */
+        0,  0,  1, 0,  0,  0,                     /* one column */
+        7,  0,  3, 0,  0,  0,                     /* k: longs 1 2 3 */
+        1,  0,  0, 0,  0,  0, 0, 0, 2, 0, 0,   0,
+        0,  0,  0, 0,  3,  0, 0, 0, 0, 0, 0,   0}; /* the value table follows */
+    uint8_t ktext[sizeof key + sizeof text];
+    memcpy(ktext, key, sizeof key);
+    memcpy(ktext + sizeof key, text, sizeof text);
+    const char *cs[] = {"c", "s"}, *sc[] = {"s", "c"}, *c1[] = {"c"},
+               *s1[] = {"s"};
+    struct {
+      const char *what;
+      uint8_t *body;
+      int64_t len;
+      const char *const *names;
+      int n;
+    } cases[] = {
+        {"text columns", text, (int64_t)sizeof text, cs, 2},
+        {"text columns reordered", text, (int64_t)sizeof text, sc, 2},
+        {"one-character text column", text, (int64_t)sizeof text, c1, 1},
+        {"list-of-strings column", text, (int64_t)sizeof text, s1, 1},
+        {"keyed table text columns", ktext, (int64_t)sizeof ktext, cs, 2},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+      r = q_decode_cols(cases[i].body, cases[i].len, 0, cases[i].names,
+                        cases[i].n, err, sizeof err);
+      ray_t *vals = r;
+      if (r != NULL && !RAY_IS_ERR(r) && r->type == RAY_LIST && r->len == 2)
+        vals = ((ray_t **)ray_data(r))[1];
+      if (!text_cols_ok(vals, cases[i].n)) {
+        fprintf(stderr, "cols selftest: %s did not decode to text: %s\n",
+                cases[i].what, r && RAY_IS_ERR(r) ? ray_err_code(r) : err);
+        failures++;
+      }
+      release_any(r);
+    }
+    failures +=
+        expect_cols("text columns as q_decode", text, (int64_t)sizeof text, 0,
+                    cs, 2, text, (int64_t)sizeof text, 0);
+    failures += expect_cols("keyed text columns as q_decode", ktext,
+                            (int64_t)sizeof ktext, 0, cs, 2, ktext,
+                            (int64_t)sizeof ktext, 0);
+  }
 
   /* Symbols are skipped a word at a time: end a skipped symbol column at
    * every offset within a word, with the next column's bytes after it. */
